@@ -21,8 +21,8 @@ security gateway, and a stdio shim.
 
 ---
 
-<video src="https://github.com/user-attachments/assets/7307875b-b388-4b0b-adad-13dfb551395e"
-       controls muted playsinline width="100%"></video>
+[<video src="https://github.com/user-attachments/assets/58642412-6b77-4f37-88d2-5adbf1a4b233"
+       controls muted playsinline width="100%"></video>](https://github.com/user-attachments/assets/58642412-6b77-4f37-88d2-5adbf1a4b233)
 
 <p align="center"><sub>The full loop: agent asks to run <code>rm -rf /</code> → BLOCKED with a ledger receipt → risky refund ESCALATES → human approves → retry ALLOWED. One gate, every tool call.</sub></p>
 
