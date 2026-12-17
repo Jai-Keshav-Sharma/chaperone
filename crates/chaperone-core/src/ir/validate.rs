@@ -19,6 +19,7 @@ pub enum ValidationErrorCode {
     NullValueOperand,
     InvalidTimeFormat,
     EmptyTimezone,
+    InvalidTimezone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +188,12 @@ fn validate_condition(node: &ConditionNode, rule_id: &str, errs: &mut Vec<Valida
                     ValidationErrorCode::EmptyTimezone,
                     Some(rule_id.to_string()),
                     "time_between tz must not be empty",
+                ));
+            } else if tz.parse::<chrono_tz::Tz>().is_err() {
+                errs.push(ValidationError::new(
+                    ValidationErrorCode::InvalidTimezone,
+                    Some(rule_id.to_string()),
+                    format!("time_between tz {tz:?} is not a valid IANA timezone name"),
                 ));
             }
         }
@@ -458,6 +465,26 @@ mod tests {
             errs.iter()
                 .any(|e| matches!(e.code, ValidationErrorCode::EmptyTimezone))
         );
+    }
+
+    #[test]
+    fn invalid_timezone_rejected() {
+        for bad in ["Mars/Olympus", "IST", "UTC+5", "asia/kolkata"] {
+            let mut v = base();
+            v["rules"][0]["condition"] = json!({
+                "op": "time_between",
+                "start": "09:00",
+                "end": "17:00",
+                "tz": bad,
+                "days": ["mon"]
+            });
+            let errs = validate(&parse(v)).expect_err("must fail");
+            assert!(
+                errs.iter()
+                    .any(|e| matches!(e.code, ValidationErrorCode::InvalidTimezone)),
+                "tz {bad:?} should be rejected"
+            );
+        }
     }
 
     #[test]

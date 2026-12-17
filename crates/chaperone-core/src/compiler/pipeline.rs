@@ -2,7 +2,7 @@
 //! (1 retry) → transpile → lint conflict report → human review gate.
 //! NEVER auto-activates (Law 2 + build-plan: never_auto_activates).
 
-use crate::compiler::providers::CompilerProvider;
+use crate::compiler::providers::{CompilerProvider, RetryFeedback};
 use crate::models::ir::Policy;
 
 /// The pipeline result: validated IR + transpiled Cedar + the lint conflict
@@ -47,22 +47,32 @@ pub fn compile_sop(
     let policy = match parse_and_validate(&first.ir_text) {
         Ok(p) => p,
         Err(err) => {
-            // One retry with the error hint.
+            // One retry with the rejected output + the validation error.
             let retry = provider
-                .compile(sop, Some(&err))
+                .compile(
+                    sop,
+                    Some(&RetryFeedback {
+                        previous_output: &first.ir_text,
+                        error_hint: &err,
+                    }),
+                )
                 .map_err(CompileError::Provider)?;
             parse_and_validate(&retry.ir_text)
                 .map_err(|e2| CompileError::Validation(format!("{err}; retry also failed: {e2}")))?
         }
     };
 
-    // Wall 2: transpile (a policy that cannot compile must not be activatable).
+    // Wall 2: transpile + parse the generated Cedar (a policy that cannot
+    // compile must not be activatable). `CedarEngine::compile` is the exact
+    // parse + PolicySet-add wall the active policy set goes through at load.
     let cedar_text = crate::engine::cedar_compile::to_cedar(&policy)
         .map_err(|e| CompileError::Transpile(e.to_string()))?
         .into_iter()
         .map(|c| c.text)
         .collect::<Vec<_>>()
         .join("\n");
+    crate::engine::cedar_engine::CedarEngine::compile(std::slice::from_ref(&policy))
+        .map_err(|e| CompileError::Transpile(e.to_string()))?;
 
     // Lint: the conflict report (ERROR findings block activation — surfaced
     // to the human reviewer).
@@ -158,19 +168,28 @@ mod tests {
             fn compile(
                 &self,
                 _sop: &str,
-                error_hint: Option<&str>,
+                retry: Option<&RetryFeedback<'_>>,
             ) -> Result<crate::compiler::providers::ProviderOutput, String> {
                 let n = self
                     .calls
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n == 0 {
+                    assert!(retry.is_none(), "first attempt has no retry feedback");
                     // Invalid first attempt.
                     Ok(crate::compiler::providers::ProviderOutput {
                         ir_text: r#"{"ir_version":"1","policy_id":"bad","version":1,"description":"d","rules":[{"rule_id":"r1","description":"d","effect":"allow","target":{"tools":["fs.read"]},"condition":{"op":"bogus","args":[]}}]}"#.into(),
                         model: "retry".into(),
                     })
                 } else {
-                    assert!(error_hint.is_some(), "retry carries the error hint");
+                    let feedback = retry.expect("retry carries feedback");
+                    assert!(
+                        !feedback.error_hint.is_empty(),
+                        "retry carries the validation error"
+                    );
+                    assert!(
+                        feedback.previous_output.contains("bogus"),
+                        "retry carries the previous rejected output"
+                    );
                     Ok(crate::compiler::providers::ProviderOutput {
                         ir_text: VALID_IR.into(),
                         model: "retry".into(),

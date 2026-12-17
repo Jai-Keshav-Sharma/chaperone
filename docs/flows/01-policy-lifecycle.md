@@ -51,9 +51,13 @@ decides, per deployment and per policy:
 | `AnthropicClient` | Anthropic native (structured outputs) |
 | `OpenAICompatClient` | OpenAI, Gemini, Mistral, Groq, Together, Fireworks, DeepSeek, vLLM, LM Studio, llama.cpp server (OpenAI-compatible API) |
 | `OllamaClient` | Ollama native (local models) |
-| `FixtureClient` | Recorded responses; zero network in CI/tests |
+| `FixtureClient` | Recorded responses (`<sop>.ir.json`); zero network in CI/tests |
 
 - Capability flag per adapter: `supports_json_schema` → strict schema path, else prompt + strict parse + retry.
+- The schema (`compiler/schema.rs`) is generated from the IR types via `schemars` and normalized to the provider-supported subset: `oneOf`→`anyOf`, every object closed (`additionalProperties:false`, all keys required), unsupported constraints/formats stripped, recursive `ConditionNode` unrolled to bounded depth so it is acyclic (Anthropic rejects recursive schemas).
+- Structured-output wire formats: Anthropic `output_config.format` (`anthropic-version: 2026-10-21`, default model `claude-sonnet-4-6`); OpenAI-compat `response_format.json_schema` with `strict:true`; Ollama `format`. On HTTP 400 the provider retries once prompt-only and remembers schema is unsupported for that instance.
+- Retry (wall 1, exactly one) sends the compile prompt + validation error + previous rejected output, so the model fixes the specific mistake.
+- Default when the CLI `--provider` is omitted: Anthropic key → anthropic; Groq/Gemini/OpenAI key → openai-compat; else local Ollama (`OLLAMA_BASE_URL`, default `http://127.0.0.1:11434`, model `qwen2.5-coder:7b`). Explicit `--provider fixture` needs `<sop>.ir.json` (offline CI).
 - Local models = privacy story for regulated buyers ("compile your SOPs on your own machine").
 - Cloud models = quality option. User chooses per deployment.
 

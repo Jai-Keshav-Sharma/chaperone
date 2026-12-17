@@ -10,6 +10,7 @@ pub mod document;
 pub mod pipeline;
 pub mod prompts;
 pub mod providers;
+pub mod schema;
 
 pub use pipeline::{CompileError, CompileResult, compile_sop};
 pub use providers::{

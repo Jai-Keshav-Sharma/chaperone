@@ -6,6 +6,9 @@
 //! prompt and return raw IR text; validation/retry/trust live in the pipeline,
 //! never in the client (Law 2: LLM output without human approval is inert).
 
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Which provider kind is in use (config: `compiler.provider`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -37,15 +40,41 @@ pub struct ProviderOutput {
     pub model: String,
 }
 
+/// Feedback for the one allowed retry after a validation failure (wall 1).
+/// Carries both the rejected output and the validation error so the model can
+/// correct the specific mistake instead of regenerating blindly.
+pub struct RetryFeedback<'a> {
+    pub previous_output: &'a str,
+    pub error_hint: &'a str,
+}
+
 /// The LLM client seam. Implementations are thin: send the prompt, return
 /// the text. Validation/retry/trust live in the pipeline, not the client.
 pub trait CompilerProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
 
+    /// Whether this provider sends the Policy IR JSON schema with the request
+    /// (structured outputs). Default false = prompt-only strict-parse path.
+    fn supports_json_schema(&self) -> bool {
+        false
+    }
+
     /// Compile an SOP (or a re-prompt after a validation failure) into raw
-    /// policy IR text. The `error_hint` is the previous validation error for
-    /// the retry (wall 1: 1 retry, then reject).
-    fn compile(&self, sop: &str, error_hint: Option<&str>) -> Result<ProviderOutput, String>;
+    /// policy IR text. `retry` is Some only on the single retry (wall 1).
+    fn compile(
+        &self,
+        sop: &str,
+        retry: Option<&RetryFeedback<'_>>,
+    ) -> Result<ProviderOutput, String>;
+}
+
+/// The prompt for this call: the compile prompt, or the retry prompt with the
+/// previous rejected output and validation error.
+fn prompt_for(sop: &str, retry: Option<&RetryFeedback<'_>>) -> String {
+    match retry {
+        Some(r) => crate::compiler::prompts::retry_prompt(sop, r.previous_output, r.error_hint),
+        None => crate::compiler::prompts::compile_prompt(sop),
+    }
 }
 
 /// The offline fixture provider: returns recorded IR for a known SOP.
@@ -70,7 +99,11 @@ impl CompilerProvider for FixtureProvider {
         ProviderKind::Fixture
     }
 
-    fn compile(&self, _sop: &str, _error_hint: Option<&str>) -> Result<ProviderOutput, String> {
+    fn compile(
+        &self,
+        _sop: &str,
+        _retry: Option<&RetryFeedback<'_>>,
+    ) -> Result<ProviderOutput, String> {
         Ok(ProviderOutput {
             ir_text: self.fixture.clone(),
             model: self.model.clone(),
@@ -115,14 +148,15 @@ fn extract_json(reply: &str) -> String {
     trimmed.to_string()
 }
 
-/// Anthropic native Messages API (structured-output capable; we use the plain
-/// completion path and rely on the prompt + strict parse + retry — the
-/// `supports_json_schema` capability flag is currently false for all providers,
-/// so the pipeline's strict-parse wall applies uniformly).
+/// Anthropic native Messages API with structured outputs
+/// (`output_config.format`). If the endpoint/model rejects the schema (HTTP
+/// 400), the call falls back once to the prompt-only path and remembers that
+/// the schema is unsupported for this provider instance.
 pub struct AnthropicProvider {
     endpoint: String,
     model: String,
     api_key: String,
+    schema_ok: AtomicBool,
 }
 
 impl AnthropicProvider {
@@ -133,7 +167,35 @@ impl AnthropicProvider {
                 .unwrap_or_else(|_| "https://api.anthropic.com".to_string()),
             model: model.into(),
             api_key: api_key.into(),
+            schema_ok: AtomicBool::new(true),
         }
+    }
+
+    fn request_body(&self, prompt: &str, use_schema: bool) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": 4096,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        if use_schema {
+            body["output_config"] = json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": crate::compiler::schema::policy_json_schema(),
+                }
+            });
+        }
+        body
+    }
+
+    fn send(&self, body: Value) -> Result<Value, ureq::Error> {
+        let resp = http_agent()
+            .post(&format!("{}/v1/messages", self.endpoint))
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2026-10-21")
+            .send_json(body)?;
+        resp.into_body().read_json()
     }
 }
 
@@ -142,27 +204,30 @@ impl CompilerProvider for AnthropicProvider {
         ProviderKind::Anthropic
     }
 
-    fn compile(&self, sop: &str, error_hint: Option<&str>) -> Result<ProviderOutput, String> {
-        let prompt = match error_hint {
-            Some(h) => crate::compiler::prompts::retry_prompt(sop, h),
-            None => crate::compiler::prompts::compile_prompt(sop),
+    fn supports_json_schema(&self) -> bool {
+        true
+    }
+
+    fn compile(
+        &self,
+        sop: &str,
+        retry: Option<&RetryFeedback<'_>>,
+    ) -> Result<ProviderOutput, String> {
+        let prompt = prompt_for(sop, retry);
+        let use_schema = self.supports_json_schema() && self.schema_ok.load(Ordering::Relaxed);
+        let json = match self.send(self.request_body(&prompt, use_schema)) {
+            Ok(json) => json,
+            Err(ureq::Error::StatusCode(400)) if use_schema => {
+                match self.send(self.request_body(&prompt, false)) {
+                    Ok(json) => {
+                        self.schema_ok.store(false, Ordering::Relaxed);
+                        json
+                    }
+                    Err(e) => return Err(format!("anthropic request failed: {e}")),
+                }
+            }
+            Err(e) => return Err(format!("anthropic request failed: {e}")),
         };
-        let body = serde_json::json!({
-            "model": self.model,
-            "max_tokens": 4096,
-            "temperature": 0,
-            "messages": [{"role": "user", "content": prompt}],
-        });
-        let resp = http_agent()
-            .post(&format!("{}/v1/messages", self.endpoint))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .send_json(body)
-            .map_err(|e| format!("anthropic request failed: {e}"))?;
-        let json: serde_json::Value = resp
-            .into_body()
-            .read_json()
-            .map_err(|e| format!("anthropic response parse failed: {e}"))?;
         let text = json["content"]
             .as_array()
             .and_then(|a| a.iter().find_map(|b| b["text"].as_str()))
@@ -174,12 +239,16 @@ impl CompilerProvider for AnthropicProvider {
     }
 }
 
-/// OpenAI-compatible chat/completions API: covers OpenAI, Gemini, Mistral,
-/// Groq, DeepSeek, vLLM, LM Studio, llama.cpp server (flows/01 adapter table).
+/// OpenAI-compatible chat/completions API with strict structured outputs
+/// (`response_format: {type: "json_schema", json_schema: {strict: true}}`).
+/// Covers OpenAI, Gemini, Mistral, Groq, DeepSeek, vLLM, LM Studio, llama.cpp
+/// server (flows/01 adapter table). Compat servers without schema support get
+/// the prompt-only fallback on HTTP 400 (remembered for this instance).
 pub struct OpenaiCompatProvider {
     endpoint: String,
     model: String,
     api_key: Option<String>,
+    schema_ok: AtomicBool,
 }
 
 impl OpenaiCompatProvider {
@@ -194,7 +263,36 @@ impl OpenaiCompatProvider {
             endpoint: endpoint.into(),
             model: model.into(),
             api_key: api_key.map(|k| k.into()),
+            schema_ok: AtomicBool::new(true),
         }
+    }
+
+    fn request_body(&self, prompt: &str, use_schema: bool) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        if use_schema {
+            body["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "policy_ir",
+                    "strict": true,
+                    "schema": crate::compiler::schema::policy_json_schema(),
+                }
+            });
+        }
+        body
+    }
+
+    fn send(&self, body: Value) -> Result<Value, ureq::Error> {
+        let mut req = http_agent().post(&format!("{}/chat/completions", self.endpoint));
+        if let Some(k) = &self.api_key {
+            req = req.header("authorization", &format!("Bearer {k}"));
+        }
+        let resp = req.send_json(body)?;
+        resp.into_body().read_json()
     }
 }
 
@@ -203,27 +301,30 @@ impl CompilerProvider for OpenaiCompatProvider {
         ProviderKind::OpenaiCompat
     }
 
-    fn compile(&self, sop: &str, error_hint: Option<&str>) -> Result<ProviderOutput, String> {
-        let prompt = match error_hint {
-            Some(h) => crate::compiler::prompts::retry_prompt(sop, h),
-            None => crate::compiler::prompts::compile_prompt(sop),
+    fn supports_json_schema(&self) -> bool {
+        true
+    }
+
+    fn compile(
+        &self,
+        sop: &str,
+        retry: Option<&RetryFeedback<'_>>,
+    ) -> Result<ProviderOutput, String> {
+        let prompt = prompt_for(sop, retry);
+        let use_schema = self.supports_json_schema() && self.schema_ok.load(Ordering::Relaxed);
+        let json = match self.send(self.request_body(&prompt, use_schema)) {
+            Ok(json) => json,
+            Err(ureq::Error::StatusCode(400)) if use_schema => {
+                match self.send(self.request_body(&prompt, false)) {
+                    Ok(json) => {
+                        self.schema_ok.store(false, Ordering::Relaxed);
+                        json
+                    }
+                    Err(e) => return Err(format!("openai-compat request failed: {e}")),
+                }
+            }
+            Err(e) => return Err(format!("openai-compat request failed: {e}")),
         };
-        let body = serde_json::json!({
-            "model": self.model,
-            "temperature": 0,
-            "messages": [{"role": "user", "content": prompt}],
-        });
-        let mut req = http_agent().post(&format!("{}/chat/completions", self.endpoint));
-        if let Some(k) = &self.api_key {
-            req = req.header("authorization", &format!("Bearer {k}"));
-        }
-        let resp = req
-            .send_json(body)
-            .map_err(|e| format!("openai-compat request failed: {e}"))?;
-        let json: serde_json::Value = resp
-            .into_body()
-            .read_json()
-            .map_err(|e| format!("openai-compat response parse failed: {e}"))?;
         let text = json["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| format!("openai-compat: no message content: {json}"))?;
@@ -245,7 +346,7 @@ pub fn build_provider(kind: ProviderKind) -> Result<Box<dyn CompilerProvider>, S
     match kind {
         ProviderKind::Anthropic => {
             let key = env_required("ANTHROPIC_API_KEY")?;
-            let model = env_or("CHAPERONE_ANTHROPIC_MODEL", "claude-sonnet-4-5");
+            let model = env_or("CHAPERONE_ANTHROPIC_MODEL", "claude-sonnet-4-6");
             Ok(Box::new(AnthropicProvider::new(key, model)))
         }
         ProviderKind::OpenaiCompat => {
@@ -301,10 +402,13 @@ fn env_or(key: &str, default: &str) -> String {
     env_opt(key).unwrap_or_else(|| default.to_string())
 }
 
-/// Ollama native /api/chat (local models — the privacy path, flows/01).
+/// Ollama native /api/chat (local models — the privacy path, flows/01). Sends
+/// the IR JSON schema via `format`; falls back to the prompt-only path on HTTP
+/// 400 (older servers/models), remembered for this instance.
 pub struct OllamaProvider {
     endpoint: String,
     model: String,
+    schema_ok: AtomicBool,
 }
 
 impl OllamaProvider {
@@ -313,7 +417,27 @@ impl OllamaProvider {
         OllamaProvider {
             endpoint: endpoint.into(),
             model: model.into(),
+            schema_ok: AtomicBool::new(true),
         }
+    }
+
+    fn request_body(&self, prompt: &str, use_schema: bool) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "stream": false,
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        if use_schema {
+            body["format"] = crate::compiler::schema::policy_json_schema();
+        }
+        body
+    }
+
+    fn send(&self, body: Value) -> Result<Value, ureq::Error> {
+        let resp = http_agent()
+            .post(&format!("{}/api/chat", self.endpoint))
+            .send_json(body)?;
+        resp.into_body().read_json()
     }
 }
 
@@ -322,24 +446,30 @@ impl CompilerProvider for OllamaProvider {
         ProviderKind::Ollama
     }
 
-    fn compile(&self, sop: &str, error_hint: Option<&str>) -> Result<ProviderOutput, String> {
-        let prompt = match error_hint {
-            Some(h) => crate::compiler::prompts::retry_prompt(sop, h),
-            None => crate::compiler::prompts::compile_prompt(sop),
+    fn supports_json_schema(&self) -> bool {
+        true
+    }
+
+    fn compile(
+        &self,
+        sop: &str,
+        retry: Option<&RetryFeedback<'_>>,
+    ) -> Result<ProviderOutput, String> {
+        let prompt = prompt_for(sop, retry);
+        let use_schema = self.supports_json_schema() && self.schema_ok.load(Ordering::Relaxed);
+        let json = match self.send(self.request_body(&prompt, use_schema)) {
+            Ok(json) => json,
+            Err(ureq::Error::StatusCode(400)) if use_schema => {
+                match self.send(self.request_body(&prompt, false)) {
+                    Ok(json) => {
+                        self.schema_ok.store(false, Ordering::Relaxed);
+                        json
+                    }
+                    Err(e) => return Err(format!("ollama request failed: {e}")),
+                }
+            }
+            Err(e) => return Err(format!("ollama request failed: {e}")),
         };
-        let body = serde_json::json!({
-            "model": self.model,
-            "stream": false,
-            "messages": [{"role": "user", "content": prompt}],
-        });
-        let resp = http_agent()
-            .post(&format!("{}/api/chat", self.endpoint))
-            .send_json(body)
-            .map_err(|e| format!("ollama request failed: {e}"))?;
-        let json: serde_json::Value = resp
-            .into_body()
-            .read_json()
-            .map_err(|e| format!("ollama response parse failed: {e}"))?;
         let text = json["message"]["content"]
             .as_str()
             .ok_or_else(|| format!("ollama: no message content: {json}"))?;
@@ -353,11 +483,15 @@ impl CompilerProvider for OllamaProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn fixture_provider_offline() {
         let p = FixtureProvider::new(r#"{"ir_version":"1"}"#);
         assert_eq!(p.kind(), ProviderKind::Fixture);
+        assert!(!p.supports_json_schema());
         let out = p.compile("some sop", None).expect("offline");
         assert_eq!(out.ir_text, r#"{"ir_version":"1"}"#);
         assert_eq!(out.model, "fixture");
@@ -389,5 +523,173 @@ mod tests {
         assert_eq!(extract_json("{\"a\":1}"), "{\"a\":1}");
         // Nested braces survive.
         assert_eq!(extract_json("{\"a\":{\"b\":2}}"), "{\"a\":{\"b\":2}}");
+    }
+
+    /// A tiny single-threaded HTTP mock: replies with `responses` in order and
+    /// records every request body it receives.
+    struct MockServer {
+        base: String,
+        bodies: Arc<Mutex<Vec<Value>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(responses: Vec<(u16, Value)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let bodies_thread = bodies.clone();
+            let handle = std::thread::spawn(move || {
+                for (status, response) in responses {
+                    let (mut stream, _) = listener.accept().expect("accept");
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut chunk).expect("read");
+                        assert!(n > 0, "client closed before request headers");
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut chunk).expect("read body");
+                        assert!(n > 0, "client closed before request body");
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len])
+                            .expect("json body");
+                    bodies_thread.lock().unwrap().push(body);
+                    let text = response.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    stream.write_all(reply.as_bytes()).expect("write");
+                    stream.flush().ok();
+                }
+            });
+            MockServer {
+                base: format!("http://{addr}"),
+                bodies,
+                handle: Some(handle),
+            }
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.bodies.lock().unwrap().clone()
+        }
+
+        fn join(&mut self) {
+            if let Some(h) = self.handle.take() {
+                h.join().expect("mock server thread");
+            }
+        }
+    }
+
+    const IR: &str =
+        r#"{"ir_version":"1","policy_id":"p","version":1,"description":"d","rules":[]}"#;
+
+    #[test]
+    fn anthropic_sends_output_config_schema_and_falls_back_on_400() {
+        let ok_reply = json!({"content": [{"type": "text", "text": IR}]});
+        let mut server = MockServer::start(vec![
+            (400, json!({"error": "schema unsupported"})),
+            (200, ok_reply.clone()),
+            (200, ok_reply),
+        ]);
+        // AnthropicProvider reads ANTHROPIC_BASE_URL in new(); override the
+        // private endpoint to point at the mock server.
+        let mut provider = AnthropicProvider::new("test-key", "test-model");
+        provider.endpoint = server.base.clone();
+        assert!(provider.supports_json_schema());
+
+        let first = provider.compile("SOP", None).expect("fallback compile");
+        assert_eq!(first.ir_text, IR);
+        let bodies = server.bodies();
+        assert!(bodies[0]["output_config"]["format"]["type"] == "json_schema");
+        assert!(bodies[0]["output_config"]["format"]["schema"].is_object());
+        assert!(bodies[1].get("output_config").is_none(), "plain fallback");
+
+        // Second call remembers the schema was unsupported: one request only.
+        let second = provider.compile("SOP", None).expect("plain compile");
+        assert_eq!(second.ir_text, IR);
+        assert_eq!(server.bodies().len(), 3);
+        assert!(server.bodies()[2].get("output_config").is_none());
+        server.join();
+    }
+
+    #[test]
+    fn openai_compat_sends_strict_json_schema() {
+        let reply = json!({"choices": [{"message": {"content": IR}}]});
+        let mut server = MockServer::start(vec![(200, reply)]);
+        let provider = OpenaiCompatProvider::new(server.base.clone(), "test-model", Some("k"));
+        assert!(provider.supports_json_schema());
+        let out = provider.compile("SOP", None).expect("compile");
+        assert_eq!(out.ir_text, IR);
+        let bodies = server.bodies();
+        let rf = &bodies[0]["response_format"];
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["strict"], true);
+        assert!(rf["json_schema"]["schema"].is_object());
+        server.join();
+    }
+
+    #[test]
+    fn openai_compat_falls_back_on_400() {
+        let reply = json!({"choices": [{"message": {"content": IR}}]});
+        let mut server = MockServer::start(vec![(400, json!({"error": "no"})), (200, reply)]);
+        let provider =
+            OpenaiCompatProvider::new(server.base.clone(), "test-model", Option::<String>::None);
+        let out = provider.compile("SOP", None).expect("fallback");
+        assert_eq!(out.ir_text, IR);
+        let bodies = server.bodies();
+        assert!(bodies[0].get("response_format").is_some());
+        assert!(bodies[1].get("response_format").is_none());
+        server.join();
+    }
+
+    #[test]
+    fn ollama_sends_format_schema() {
+        let reply = json!({"message": {"content": IR}});
+        let mut server = MockServer::start(vec![(200, reply)]);
+        let provider = OllamaProvider::new("test-model", server.base.clone());
+        assert!(provider.supports_json_schema());
+        let out = provider.compile("SOP", None).expect("compile");
+        assert_eq!(out.ir_text, IR);
+        let bodies = server.bodies();
+        assert_eq!(bodies[0]["format"]["type"], "object");
+        assert!(bodies[0]["format"]["properties"].is_object());
+        server.join();
+    }
+
+    #[test]
+    fn retry_prompt_includes_previous_output_and_error() {
+        let p = FixtureProvider::new(IR);
+        let provider = p;
+        // compile() ignores retry; the prompt builder is what carries context.
+        let prompt = prompt_for(
+            "my sop",
+            Some(&RetryFeedback {
+                previous_output: r#"{"bad":true}"#,
+                error_hint: "parse: missing field rules",
+            }),
+        );
+        assert!(prompt.contains(r#"{"bad":true}"#));
+        assert!(prompt.contains("parse: missing field rules"));
+        assert!(prompt.contains("my sop"));
+        let _ = provider;
     }
 }
