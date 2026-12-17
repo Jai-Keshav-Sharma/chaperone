@@ -196,11 +196,10 @@ The non-negotiables, enforced in code:
 ## Status
 
 The core is implemented and tested end-to-end: deterministic evaluation,
-hook interception with fail-closed denies, append-only ledger with signed
-checkpoints, HITL escalations, the NL-to-policy compiler, dashboard, and the
-benchmark. The MCP gateway and stdio shim seams land next (the signed
-request-state HMAC core is done and tested). Roadmap:
-[`docs/goals.md`](docs/goals.md).
+hook interception (Claude Code + Cursor) with fail-closed denies, the MCP
+gateway (MRTR + legacy poll-and-hold fallback) and stdio shim, append-only
+ledger with signed checkpoints, HITL escalations, the NL-to-policy compiler,
+dashboard, and the benchmark. Roadmap: [`docs/goals.md`](docs/goals.md).
 
 ## Contributing
 
