@@ -407,7 +407,18 @@ where
         } else {
             decision
         };
-        let entry = self.build_entry(req, &wire_decision, &reason, &rule_ids, &trace, &compiled);
+        // ESCALATE assigns its ticket id at the boundary BEFORE the ledger
+        // append so the DECISION entry carries escalation_id (flows/03 step 1:
+        // "appends DECISION ledger entry (linked to escalation_id)").
+        let escalation_id_out =
+            if decision == Decision::Escalate && self.mode == ServiceMode::Enforce {
+                Some(format!("esc_{}", uuid::Uuid::new_v4().simple()))
+            } else {
+                None
+            };
+        let mut entry =
+            self.build_entry(req, &wire_decision, &reason, &rule_ids, &trace, &compiled);
+        entry.escalation_id = escalation_id_out.clone();
         // Derived-counter updates: only an ALLOWED verdict in enforce mode
         // contributes to a budget/velocity counter (flows/08: shadow mode has
         // no side effects beyond the ledger; blocked/escalated decisions never
@@ -477,17 +488,15 @@ where
         // (Flow 3 step 1). Enforce mode only — shadow NEVER creates tickets
         // (flows/08 rule 3: ledger + metrics only). The DECISION entry already
         // appended; the ticket is attached to its seq.
-        let mut escalation_id_out = None;
         let mut escalation_expires_at = None;
-        if decision == Decision::Escalate && self.mode == ServiceMode::Enforce {
-            let esc_id = format!("esc_{}", uuid::Uuid::new_v4().simple());
+        if let Some(esc_id) = &escalation_id_out {
             let (pid, pver, _) = compiled
                 .governing()
                 .map(|(id, v, h)| (id.to_string(), v, h.to_string()))
                 .unwrap_or_else(|| ("__none__".to_string(), 0, "0".repeat(64)));
             match self
                 .escalations
-                .create(&esc_id, req, &pid, pver, &rule_ids)
+                .create(esc_id, req, &pid, pver, &rule_ids)
                 .await
             {
                 Ok(()) => {
@@ -508,8 +517,7 @@ where
                             )),
                         );
                     }
-                    escalation_id_out = Some(esc_id.clone());
-                    escalation_expires_at = Some(self.escalations.expires_at_for(&esc_id).await);
+                    escalation_expires_at = Some(self.escalations.expires_at_for(esc_id).await);
                 }
                 Err(e) => {
                     // Ticket creation failed → ledger-class failure (fail-closed).
@@ -671,7 +679,7 @@ where
             reason_code: reason_code_str(reason).to_string(),
             decision_trace: serde_json::to_string(trace).unwrap_or_else(|_| "[]".to_string()),
             evaluation_latency_ms: 0.0,
-            escalation_id: None,
+            escalation_id: req.escalation_id.clone(),
         }
     }
 }
@@ -1347,6 +1355,20 @@ mod tests {
             .expect("ticket row");
         assert_eq!(row.status, "pending");
         assert_eq!(row.decision_entry_seq, Some(resp.entry_seq as i64));
+
+        // The ESCALATE DECISION entry itself carries escalation_id (flows/03
+        // step 1: "appends DECISION ledger entry (linked to escalation_id)").
+        let entries = store.all_ledger_entries().await.unwrap();
+        let escalate_entry = entries
+            .iter()
+            .find(|e| e.entry_seq == resp.entry_seq)
+            .expect("escalate entry");
+        assert_eq!(escalate_entry.decision, "ESCALATE");
+        assert_eq!(
+            escalate_entry.escalation_id.as_deref(),
+            Some(esc_id.as_str()),
+            "ESCALATE DECISION entry carries escalation_id"
+        );
     }
 
     /// Approve the ticket, retry with the SAME escalation_id + params →
@@ -1392,6 +1414,27 @@ mod tests {
             row.decision_entry_seq,
             Some(original_seq),
             "decision_entry_seq must keep the original ESCALATE entry seq"
+        );
+
+        // Both DECISION entries carry escalation_id: the original ESCALATE
+        // and the retry's ALLOW (flows/03 step 4 evidence chain).
+        let entries = store.all_ledger_entries().await.unwrap();
+        let original = entries
+            .iter()
+            .find(|e| e.entry_seq == esc.entry_seq)
+            .expect("original escalate entry");
+        assert_eq!(original.decision, "ESCALATE");
+        assert_eq!(original.escalation_id.as_deref(), Some(esc_id.as_str()));
+        let retry_entry = entries
+            .iter()
+            .find(|e| e.request_id == "req_retry_1")
+            .expect("retry entry");
+        assert_eq!(retry_entry.decision, "ALLOW");
+        assert_eq!(retry_entry.reason_code, "ESCALATION_APPROVED");
+        assert_eq!(
+            retry_entry.escalation_id.as_deref(),
+            Some(esc_id.as_str()),
+            "retry DECISION entry carries escalation_id"
         );
 
         // A second retry → already consumed (block) — also a fresh request_id.
