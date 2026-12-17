@@ -15,6 +15,7 @@ pub mod decision;
 pub mod engine;
 pub mod escalation;
 pub mod ir;
+pub mod keys;
 pub mod ledger;
 pub mod models;
 pub mod storage;

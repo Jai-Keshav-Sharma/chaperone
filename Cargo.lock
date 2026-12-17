@@ -476,6 +476,7 @@ dependencies = [
  "chrono-tz",
  "ed25519-dalek",
  "futures-util",
+ "hkdf",
  "hmac",
  "proptest",
  "redis",

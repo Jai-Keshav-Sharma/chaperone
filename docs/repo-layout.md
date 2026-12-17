@@ -18,6 +18,7 @@ chaperone/                              # Jai-Keshav-Sharma/chaperone (private u
 │   │   └── src/
 │   │       ├── models/              # decision, ir, ledger entry, escalation, reason codes (serde, strict)
 │   │       ├── canonical.rs         # canonical_dumps + sha256_hex — the ONLY hashing path
+│   │       ├── keys.rs              # HKDF-SHA256 purpose-bound keys (root → requestState/webhook)
 │   │       ├── clock.rs             # Clock trait, SystemClock, FixedClock
 │   │       ├── ir/                  # IR types, validation, lint (the 9 closed ops)
 │   │       ├── engine/              # IR→Cedar transpile, cedar eval, reference evaluator,
