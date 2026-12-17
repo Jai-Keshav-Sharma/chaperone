@@ -9,15 +9,23 @@
 //!     `additionalProperties: false` (OpenAI strict mode requirement);
 //!   - unsupported constraints/formats removed (`minimum`, `maximum`,
 //!     `default`, integer `format: "uint32"`, `$schema`, `const`→`enum`);
+//!   - `ConditionNode` variants that differ only in their `op` enum are merged
+//!     into one branch (`and`/`or`/`not`, the six comparisons, `in`/`not_in`).
+//!     Structured-output APIs compile each `anyOf` branch into grammar states;
+//!     fewer branches keeps the schema inside provider state budgets (Gemini)
+//!     while describing the exact same JSON;
+//!   - logical `args` arrays carry `minItems: 1` (IR validation requires at
+//!     least one argument; `not`'s exactly-one upper bound stays with IR
+//!     validation because Anthropic rejects `maxItems`);
 //!   - the recursive `ConditionNode` definition is unrolled to a bounded depth
-//!     (Anthropic rejects recursive schemas) with a leaf-only union at the
-//!     bottom, so the schema stays acyclic and fully typed.
+//!     with a leaf-only union at the bottom, so the schema is acyclic
+//!     (Anthropic rejects recursive schemas).
 
 use serde_json::{Value, json};
 
-/// Bounded logical nesting depth for structured-output schemas (condition at
-/// the top + 4 nested logical levels; deeper nesting is still accepted by IR
-/// validation and can be produced on the prompt-only path).
+/// Bounded logical nesting depth (condition at the top + 4 nested logical
+/// levels; deeper nesting is still accepted by IR validation and can be
+/// produced on the prompt-only path).
 const CONDITION_LEVELS: usize = 4;
 
 /// The sanitized Policy IR schema. Deterministic for a given build (built
@@ -35,6 +43,8 @@ pub fn policy_json_schema() -> Value {
             // uses in practice. IR validation + the strict serde parse still
             // enforce the full contract.
             normalize_value_operand(&mut schema);
+            merge_condition_variants(&mut schema);
+            require_logical_args(&mut schema);
             unroll_condition(&mut schema, CONDITION_LEVELS);
             schema
         })
@@ -146,6 +156,93 @@ fn normalize_value_operand(schema: &mut Value) {
                     ]
                 }),
             );
+        }
+    }
+}
+
+/// Collapse `ConditionNode` `anyOf` variants that are structurally identical
+/// except for their `op` enum into a single branch (the six comparison ops,
+/// `and`/`or`/`not`, `in`/`not_in`). Exact: a value matching any original
+/// variant matches the merged branch and vice versa.
+fn merge_condition_variants(schema: &mut Value) {
+    let Some(variants) = schema
+        .pointer_mut("/$defs/ConditionNode/anyOf")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    // `None` key = variant without an op enum (not expected for ConditionNode):
+    // keep it standalone rather than merging by accident.
+    let mut merged: Vec<(Option<Value>, Value)> = Vec::new();
+    for variant in variants.drain(..) {
+        let mut key = variant.clone();
+        let key_is_grouped = if let Some(ops) = key
+            .pointer_mut("/properties/op/enum")
+            .and_then(Value::as_array_mut)
+        {
+            ops.clear();
+            // Variant-level annotations can differ between otherwise identical
+            // branches (e.g. `not` carries an arity note); they are not part of
+            // the structural shape and cannot describe a merged branch, so
+            // they are ignored by the key and dropped on merge below.
+            if let Some(obj) = key.as_object_mut() {
+                obj.remove("description");
+                obj.remove("title");
+            }
+            true
+        } else {
+            false
+        };
+        if key_is_grouped
+            && let Some((_, existing)) = merged
+                .iter_mut()
+                .find(|(k, _)| k.as_ref().is_some_and(|existing_key| *existing_key == key))
+        {
+            let ops = variant
+                .pointer("/properties/op/enum")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let existing_ops = existing
+                .pointer_mut("/properties/op/enum")
+                .and_then(Value::as_array_mut)
+                .expect("merged variant has an op enum");
+            for op in ops {
+                if !existing_ops.contains(&op) {
+                    existing_ops.push(op);
+                }
+            }
+            // Keep an annotation only when it applies to every merged branch.
+            for annotation in ["description", "title"] {
+                if existing.get(annotation) != variant.get(annotation)
+                    && let Some(obj) = existing.as_object_mut()
+                {
+                    obj.remove(annotation);
+                }
+            }
+            continue;
+        }
+        let group_key = if key_is_grouped { Some(key) } else { None };
+        merged.push((group_key, variant));
+    }
+    *variants = merged.into_iter().map(|(_, variant)| variant).collect();
+}
+
+/// IR validation requires `and`/`or` to have at least one argument and `not`
+/// exactly one. The schema constrains the lower bound (`minItems: 1`), which
+/// every provider supports (Anthropic supports minItems 0/1; OpenAI and Gemini
+/// support it); the `not` upper bound stays with IR validation because
+/// Anthropic rejects `maxItems`.
+fn require_logical_args(schema: &mut Value) {
+    let Some(variants) = schema
+        .pointer_mut("/$defs/ConditionNode/anyOf")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for variant in variants {
+        if let Some(args) = variant.pointer_mut("/properties/args") {
+            args["minItems"] = json!(1);
         }
     }
 }
@@ -274,12 +371,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn schema_is_strict_and_provider_compatible() {
-        let schema = policy_json_schema();
+    fn assert_strict_and_compatible(schema: &Value) {
         assert_eq!(schema["type"], "object");
         assert!(!schema.as_object().unwrap().contains_key("$schema"));
-        walk(&schema, &mut |map| {
+        walk(schema, &mut |map| {
             assert!(
                 !map.contains_key("oneOf"),
                 "oneOf must be converted to anyOf"
@@ -317,6 +412,107 @@ mod tests {
                 assert_ne!(fmt, "uint32", "non-string format must be stripped");
             }
         });
+    }
+
+    fn condition_variants(schema: &Value) -> &Vec<Value> {
+        let defs = schema["$defs"].as_object().expect("$defs");
+        let def = defs
+            .get("ConditionNode")
+            .or_else(|| defs.get("ConditionNode0"))
+            .expect("condition definition");
+        def["anyOf"].as_array().expect("condition anyOf")
+    }
+
+    fn op_enum(variant: &Value) -> Vec<String> {
+        variant["properties"]["op"]["enum"]
+            .as_array()
+            .expect("op enum")
+            .iter()
+            .map(|op| op.as_str().expect("string op").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn schema_is_strict_and_provider_compatible() {
+        let schema = policy_json_schema();
+        assert_strict_and_compatible(&schema);
+    }
+
+    /// Same-shape condition variants are merged into one anyOf branch: lower
+    /// branching keeps the schema inside provider grammar state limits
+    /// (Gemini) while describing the exact same JSON.
+    #[test]
+    fn condition_variants_merge_by_shape() {
+        let schema = policy_json_schema();
+        let variants = condition_variants(&schema);
+        let all_ops: Vec<String> = variants.iter().flat_map(op_enum).collect();
+        let mut sorted = all_ops.clone();
+        sorted.sort();
+        let mut expected = vec![
+            "and",
+            "or",
+            "not",
+            "eq",
+            "ne",
+            "lt",
+            "lte",
+            "gt",
+            "gte",
+            "in",
+            "not_in",
+            "matches",
+            "exists",
+            "time_between",
+        ];
+        expected.sort();
+        assert_eq!(sorted, expected, "every op must appear exactly once");
+        assert_eq!(variants.len(), 6, "variants merged into 6 shapes");
+
+        let op_sets: Vec<Vec<String>> = variants.iter().map(op_enum).collect();
+        assert!(
+            op_sets.iter().any(|ops| ops == &["and", "or", "not"]),
+            "logical ops share one branch"
+        );
+        assert!(
+            op_sets
+                .iter()
+                .any(|ops| ops == &["eq", "ne", "lt", "lte", "gt", "gte"]),
+            "comparison ops share one branch"
+        );
+        assert!(
+            op_sets.iter().any(|ops| ops == &["in", "not_in"]),
+            "in/not_in share one branch"
+        );
+    }
+
+    /// IR validation requires logical `args` to be non-empty; the schema
+    /// expresses the lower bound for every unrolled condition level.
+    #[test]
+    fn logical_args_require_at_least_one() {
+        let schema = policy_json_schema();
+        let defs = schema["$defs"].as_object().expect("$defs");
+        let mut logical_levels = 0;
+        for level in 0..CONDITION_LEVELS {
+            let def = &defs[&format!("ConditionNode{level}")];
+            let variants = def["anyOf"].as_array().expect("anyOf");
+            if let Some(logical) = variants
+                .iter()
+                .find(|v| v["properties"]["args"].is_object())
+            {
+                logical_levels += 1;
+                assert_eq!(
+                    logical["properties"]["args"]["minItems"], 1,
+                    "logical args at level {level} must be non-empty"
+                );
+                assert!(
+                    logical["properties"]["args"].get("maxItems").is_none(),
+                    "Anthropic rejects maxItems; `not` arity stays with IR validation"
+                );
+                let op_enum = op_enum(logical);
+                assert_eq!(op_enum, vec!["and", "or", "not"]);
+            }
+        }
+        assert_eq!(logical_levels, CONDITION_LEVELS);
     }
 
     #[test]

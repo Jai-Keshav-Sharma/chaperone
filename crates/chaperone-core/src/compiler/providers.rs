@@ -620,7 +620,13 @@ mod tests {
         assert_eq!(first.ir_text, IR);
         let bodies = server.bodies();
         assert!(bodies[0]["output_config"]["format"]["type"] == "json_schema");
-        assert!(bodies[0]["output_config"]["format"]["schema"].is_object());
+        let schema = &bodies[0]["output_config"]["format"]["schema"];
+        assert!(schema.is_object());
+        assert!(
+            schema["$defs"].get("ConditionNode0").is_some(),
+            "Anthropic rejects recursive schemas: must get the unrolled one"
+        );
+        assert!(schema["$defs"].get("ConditionNode").is_none());
         assert!(bodies[1].get("output_config").is_none(), "plain fallback");
 
         // Second call remembers the schema was unsupported: one request only.
@@ -643,7 +649,13 @@ mod tests {
         let rf = &bodies[0]["response_format"];
         assert_eq!(rf["type"], "json_schema");
         assert_eq!(rf["json_schema"]["strict"], true);
-        assert!(rf["json_schema"]["schema"].is_object());
+        let schema = &rf["json_schema"]["schema"];
+        assert!(schema.is_object());
+        assert!(
+            schema["$defs"].get("ConditionNode0").is_some(),
+            "openai-compat gets the acyclic unrolled schema"
+        );
+        assert!(schema["$defs"].get("ConditionNode").is_none());
         server.join();
     }
 
@@ -672,6 +684,11 @@ mod tests {
         let bodies = server.bodies();
         assert_eq!(bodies[0]["format"]["type"], "object");
         assert!(bodies[0]["format"]["properties"].is_object());
+        assert!(
+            bodies[0]["format"]["$defs"].get("ConditionNode0").is_some(),
+            "Ollama format schema stays acyclic"
+        );
+        assert!(bodies[0]["format"]["$defs"].get("ConditionNode").is_none());
         server.join();
     }
 
