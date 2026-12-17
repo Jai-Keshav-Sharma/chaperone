@@ -18,6 +18,7 @@
 
 use clap::Args;
 use serde_json::{Value as JsonValue, json};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Args, Debug)]
@@ -94,14 +95,21 @@ pub fn run_hook(args: HookArgs) -> i32 {
 }
 
 fn detect_host(event: &JsonValue) -> Host {
-    if event.get("hook_event_name").is_some()
-        || event.get("cursor_version").is_some()
+    if event.get("cursor_version").is_some()
         || event.get("workspace_roots").is_some()
+        || event.get("conversation_id").is_some()
     {
-        Host::Cursor
-    } else {
-        Host::ClaudeCode
+        return Host::Cursor;
     }
+    // Claude Code events are PascalCase ("PreToolUse"); Cursor events are
+    // camelCase ("preToolUse", "beforeShellExecution"). Both carry
+    // `hook_event_name`, so the case distinguishes them.
+    if let Some(name) = event.get("hook_event_name").and_then(|v| v.as_str())
+        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+    {
+        return Host::Cursor;
+    }
+    Host::ClaudeCode
 }
 
 /// Extract the normalized (tool, params) pair from a host event.
@@ -139,6 +147,70 @@ fn extract_call(event: &JsonValue) -> (String, JsonValue) {
     ("shell.exec".to_string(), json!({}))
 }
 
+/// Per-user state dir for pending hook escalations (one-shot hook processes
+/// cannot remember tickets in memory; a late CLI/dashboard approval is
+/// completed by the identical retry from this record).
+fn hook_pending_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join(".chaperone").join("hook-pending"))
+}
+
+/// Key a pending ticket to the exact call the decision service bound it to:
+/// agent + normalized tool + canonical params JSON (Law 4).
+fn pending_key(agent_id: &str, tool: &str, params: &JsonValue) -> String {
+    chaperone_core::canonical::sha256_hex(&chaperone_core::canonical::canonical_dumps(&json!({
+        "agent_id": agent_id,
+        "tool": tool,
+        "params": params
+    })))
+}
+
+fn pending_file(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.json"))
+}
+
+/// Load a pending escalation id for `key`; an expired record is pruned and
+/// ignored (expiry is automatic denial — the next run evaluates fresh).
+fn load_pending_at(dir: Option<&Path>, key: &str) -> Option<String> {
+    let path = pending_file(dir?, key);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let v: JsonValue = serde_json::from_str(&text).ok()?;
+    let id = v.get("escalation_id")?.as_str()?.to_string();
+    let expires = v.get("expires_at").and_then(|e| e.as_str()).unwrap_or("");
+    let expired = chrono::DateTime::parse_from_rfc3339(expires)
+        .map(|d| d.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+        .unwrap_or(true);
+    if expired {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(id)
+}
+
+fn save_pending_at(dir: Option<&Path>, key: &str, escalation_id: &str, expires_at: &str) {
+    let Some(dir) = dir else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("chaperone: cannot create hook state dir: {e}");
+        return;
+    }
+    let body = json!({
+        "escalation_id": escalation_id,
+        "expires_at": expires_at
+    });
+    if let Err(e) = std::fs::write(pending_file(dir, key), body.to_string()) {
+        eprintln!("chaperone: cannot persist pending escalation: {e}");
+    }
+}
+
+fn clear_pending_at(dir: Option<&Path>, key: &str) {
+    if let Some(dir) = dir {
+        let _ = std::fs::remove_file(pending_file(dir, key));
+    }
+}
+
 fn evaluate_event(event: &JsonValue, args: &HookArgs, host: Host) -> i32 {
     let (tool, tool_input) = extract_call(event);
     let session_id = event["session_id"].as_str().map(|s| s.to_string());
@@ -146,6 +218,9 @@ fn evaluate_event(event: &JsonValue, args: &HookArgs, host: Host) -> i32 {
     let agent_id = args.agent_id.clone().unwrap_or_else(|| {
         std::env::var("CHAPERONE_AGENT_ID").unwrap_or_else(|_| "local_agent".into())
     });
+    let pending_dir = hook_pending_dir();
+    let key = pending_key(&agent_id, &tool, &tool_input);
+    let pending_id = load_pending_at(pending_dir.as_deref(), &key);
     let request = json!({
         "request_id": format!("hook_{}", uuid::Uuid::new_v4().simple()),
         "agent_id": agent_id,
@@ -157,7 +232,7 @@ fn evaluate_event(event: &JsonValue, args: &HookArgs, host: Host) -> i32 {
             "delegation_depth": 0,
             "request_time": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         },
-        "escalation_id": null
+        "escalation_id": pending_id.clone()
     });
 
     let url = args
@@ -170,13 +245,39 @@ fn evaluate_event(event: &JsonValue, args: &HookArgs, host: Host) -> i32 {
     };
 
     match body["decision"].as_str() {
-        Some("ALLOW") => allow(host),
+        Some("ALLOW") => {
+            if pending_id.is_some() {
+                clear_pending_at(pending_dir.as_deref(), &key);
+            }
+            allow(host)
+        }
         Some("BLOCK") => {
             let reason = body["reason_code"].as_str().unwrap_or("BLOCKED");
+            if pending_id.is_some()
+                && matches!(
+                    reason,
+                    "ESCALATION_EXPIRED"
+                        | "ESCALATION_ALREADY_CONSUMED"
+                        | "ESCALATION_PARAMS_MISMATCH"
+                )
+            {
+                clear_pending_at(pending_dir.as_deref(), &key);
+            }
             let entry = body["entry_seq"].as_u64().unwrap_or(0);
             deny(host, &format!("{reason} (ledger #{entry})"))
         }
-        Some("ESCALATE") => hook_local_approval(host, &body, &request, args),
+        Some("ESCALATE") => {
+            let esc = body["escalation_id"].as_str().unwrap_or("?");
+            let expires = body["escalation_expires_at"].as_str().unwrap_or("?");
+            if esc != "?" {
+                save_pending_at(pending_dir.as_deref(), &key, esc, expires);
+            }
+            let code = hook_local_approval(host, &body, &request, args);
+            if code == 0 {
+                clear_pending_at(pending_dir.as_deref(), &key);
+            }
+            code
+        }
         _ => deny(host, "gate returned an unknown verdict"),
     }
 }
@@ -310,9 +411,23 @@ fn resolve_and_retry(host: Host, esc: &str, original_request: &JsonValue, args: 
     }
 }
 
+/// Map the hook's internal status to the inbox API's wire value
+/// (`/v1/escalations/{id}/resolve` accepts only `approve` | `deny`).
+fn wire_resolution(status: &str) -> &str {
+    match status {
+        "approved" => "approve",
+        "denied" => "deny",
+        other => other,
+    }
+}
+
 fn resolve(url: &str, api_token: &str, id: &str, status: &str) -> bool {
     let endpoint = format!("{url}/v1/escalations/{id}/resolve");
-    let body = json!({"resolution": status, "resolver": "hook", "note": null});
+    let body = json!({
+        "resolution": wire_resolution(status),
+        "resolver": "hook",
+        "note": null
+    });
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(1000)))
         .build()
@@ -430,6 +545,15 @@ mod tests {
             detect_host(&json!({"tool_name": "Bash", "tool_input": {}})),
             Host::ClaudeCode
         );
+        // Real Claude Code events include PascalCase hook_event_name.
+        assert_eq!(
+            detect_host(&json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"}
+            })),
+            Host::ClaudeCode
+        );
         assert_eq!(
             detect_host(&json!({"command": "ls", "cursor_version": "1.0"})),
             Host::Cursor
@@ -437,6 +561,41 @@ mod tests {
         assert_eq!(
             detect_host(&json!({"hook_event_name": "beforeShellExecution", "command": "ls"})),
             Host::Cursor
+        );
+        assert_eq!(
+            detect_host(&json!({
+                "hook_event_name": "preToolUse",
+                "cursor_version": "1.7.2",
+                "workspace_roots": ["/x"]
+            })),
+            Host::Cursor
+        );
+    }
+
+    #[test]
+    fn pending_escalation_roundtrip_and_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = pending_key("agent_1", "shell.exec", &json!({"command": "x"}));
+        assert_eq!(load_pending_at(Some(dir.path()), &key), None);
+
+        // Future expiry → remembered; cleared on ALLOW.
+        save_pending_at(Some(dir.path()), &key, "esc_1", "2099-01-01T00:00:00Z");
+        assert_eq!(
+            load_pending_at(Some(dir.path()), &key).as_deref(),
+            Some("esc_1")
+        );
+        clear_pending_at(Some(dir.path()), &key);
+        assert_eq!(load_pending_at(Some(dir.path()), &key), None);
+
+        // Expired record is pruned and ignored (expiry = automatic denial).
+        save_pending_at(Some(dir.path()), &key, "esc_old", "2000-01-01T00:00:00Z");
+        assert_eq!(load_pending_at(Some(dir.path()), &key), None);
+        assert!(!pending_file(dir.path(), &key).exists());
+
+        // Different params -> different key.
+        assert_ne!(
+            key,
+            pending_key("agent_1", "shell.exec", &json!({"command": "y"}))
         );
     }
 
@@ -472,5 +631,11 @@ mod tests {
             apply_answer(Host::ClaudeCode, "d", "esc_1", "exp", &req, &args()),
             2
         );
+    }
+
+    #[test]
+    fn resolution_wire_values_match_api_contract() {
+        assert_eq!(wire_resolution("approved"), "approve");
+        assert_eq!(wire_resolution("denied"), "deny");
     }
 }

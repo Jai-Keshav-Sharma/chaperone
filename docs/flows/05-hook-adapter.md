@@ -72,6 +72,12 @@ fail-closed — this is a Law-1 requirement, not a preference:
 - The host outcome set has FOUR values (allow/deny/ask/defer); Chaperone emits only
   allow and deny — `ask` would hand approval to the host UI and break the evidence
   chain (Flow 3 hook-local approval instead); `defer` is for chained handlers and unused.
+- Host detection: Claude Code events are PascalCase (`hook_event_name: "PreToolUse"`,
+  `session_id`, `tool_use_id`); Cursor events are camelCase (`hook_event_name:
+  "beforeShellExecution" | "preToolUse" | ...`, `cursor_version`, `workspace_roots`).
+  The hook detects the host from these fields and emits the matching envelope
+  (Claude Code nested hookSpecificOutput; Cursor flat `{permission, user_message,
+  agent_message}`).
 
 ## Steps
 
@@ -93,6 +99,17 @@ fail-closed — this is a Law-1 requirement, not a preference:
 | ESCALATE | Hook-local approval: interactive console prompt inside the hook → approve → resolve entry → re-submit → ALLOW (ESCALATION_APPROVED) → return allow | Approval happens INSIDE the hook so the RESOLVED entry exists before the host runs anything (Flow 3 invariant 4) |
 | Gate unreachable | deny (FAIL_CLOSED_GATE_UNREACHABLE) | Fail-closed: no gate, no action |
 | Shadow mode | allow + ledgered WOULD_* | Invisible observation |
+
+ESCALATE handling has two layers:
+
+- **Console available:** prompt inside the hook, bounded (default 30s). Approve → resolve
+  (inbox API wire values `approve`/`deny`) → re-submit with `escalation_id` →
+  ALLOW (ESCALATION_APPROVED) → return allow; deny → resolve denied → return deny.
+- **No console / prompt timeout (late CLI or dashboard approval):** the hook denies with
+  the `CHAPERONE_ESCALATED` ticket and persists the pending escalation per identical call
+  (agent + normalized tool + canonical params) under `~/.chaperone/hook-pending/`. The
+  identical retry re-sends `escalation_id` and completes once approved; the record is
+  cleared on ALLOW and pruned at expiry (expiry = automatic denial).
 
 ## Starter-safety pack (shipped by chaperone init)
 
@@ -124,7 +141,7 @@ this table == Flow 9's pack description.
 | Binary | Same `chaperone` binary (clap subcommand) — no interpreter; cold-start TARGET ~1ms, measured in E2 (review-3 N5) |
 | init | Careful JSON merge; writes starter pack; prints 3-command demo; never writes outside target project dir |
 | Idempotency | request_id UUIDv4 at hook boundary |
-| Testing | Table-driven event→request→verdict matrix; e2e subprocess test: `rm -rf /` event → deny with ledger ref |
+| Testing | Table-driven event→request→verdict matrix; e2e subprocess test against a live server: Claude Code + Cursor block/allow/escalate/pending-retry/approve/retry + ledger; real-console approval verified on Windows (CONIN$/CONOUT$) |
 | Distribution | Static binary (prebuilt releases, brew, cargo install); optional npx shim later |
 
 ## Pitch
