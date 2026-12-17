@@ -26,7 +26,11 @@ verifiable, Apache-2.0."
 
 ## The flow
 
-1. `tools/call` hits the gateway. Headers identify tool; body carries params.
+1. `tools/call` hits the gateway. The JSON-RPC body is the source of truth for the method
+   and tool name the upstream will execute; mirrored `Mcp-Method` / `Mcp-Name` headers
+   must match the body or the request is rejected with HTTP 400 + JSON-RPC `-32020`
+   (`HeaderMismatch`, MCP 2026-07-28 server validation). Legacy clients that omit the
+   mirrored headers are classified from the body and still governed. Body carries params.
 2. FAST-PATH DECISION (precomputed at policy load time): the engine indexes, per tool,
    whether any active rule references params (`params_required` map). At request time:
    - params_hash is ALWAYS computed as sha256 of the raw HTTP BODY bytes as received
@@ -48,10 +52,15 @@ verifiable, Apache-2.0."
    - ALLOW → forward to upstream, stream response back untouched
    - BLOCK → JSON-RPC error -32050 with structured reason {policy_id, rule_ids, entry_seq}
    - ESCALATE → MRTR InputRequiredResult (resultType: "input_required") with a SIGNED
-     requestState (below) — the protocol-native retry pattern. Poll-and-hold (≤120s) is
-     kept ONLY as a fallback for clients that mishandle MRTR.
+     opaque-string requestState (below) — the protocol-native retry pattern for modern
+     clients (protocol version 2026-07-28+ declared in `params._meta` /
+     `MCP-Protocol-Version`). Legacy clients that mishandle MRTR get the bounded
+     poll-and-hold fallback instead: hold the request, poll the escalation row every
+     250ms up to min(expiry, 120s); approved → consume + forward; denied/expired/timeout
+     → fail-closed JSON-RPC error (ticket stays pending on timeout).
 4. Non-tools/call methods (initialize, tools/list, resources) pass through but are
-   policy-addressable via context.mcp_method (lockdown policies possible).
+   policy-addressable via context.mcp_method (lockdown policies possible). Classification
+   uses the body method (not a client-supplied header), so omitting headers cannot bypass.
 
 ## Bait-and-switch binding (review BUG-2 — resolved)
 
@@ -79,9 +88,12 @@ Chaperone's primary path (all ingredients already exist — hmac crate, escalati
 params_binding_hash):
 
 ```
-requestState = HMAC(key_requestState, canonical_json({
+signature = HMAC-SHA256(key_requestState, canonical_json({
     escalation_id, expires_at, params_binding_hash, agent_id
 }))
+requestState = base64_standard(JSON({
+    escalation_id, expires_at, params_binding_hash, agent_id, sig: signature
+}))   // opaque string echoed verbatim by the client
 ```
 
 Law 4 applies HERE TOO (review-4 B2): HMAC over canonical JSON of the tuple — never
@@ -89,21 +101,25 @@ Law 4 applies HERE TOO (review-4 B2): HMAC over canonical JSON of the tuple — 
 boundary ambiguous).
 
 Key hygiene (review-3 P1-6): the requestState HMAC key is NOT the webhook secret.
-Both are DERIVED from one root secret via HKDF with distinct labels
+Both are DERIVED from one root secret via HKDF-SHA256 with distinct labels
 (derive("requestState") vs derive("webhook")) — purpose-bound keys, one root to rotate.
 
-1. ESCALATE → return InputRequiredResult with signed requestState. The escalation ticket
-   is created and ledgered as before; the human approves via the inbox (Flow 3).
-2. Client retries the identical call with requestState → gateway verifies HMAC →
-   validates escalation approved · unconsumed · params_binding_hash equality → forwards.
+1. ESCALATE → return InputRequiredResult with signed opaque-string requestState. The
+   escalation ticket is created and ledgered as before; the human approves via the inbox
+   (Flow 3).
+2. Client retries the identical call with `params.requestState` (the exact echoed string;
+   `params.inputResponses` is optional and unused when no `inputRequests` were sent) →
+   gateway verifies the HMAC → validates escalation approved · unconsumed ·
+   params_binding_hash equality → strips the gateway transport fields and forwards.
    (Single-use is enforced server-side via the consumed flag — exactly as the spec's
    one-time-redemption warning requires.)
 3. Denied/expired/tampered state → structured JSON-RPC error; ticket lives on for the
    retry path.
 
-Poll-and-hold (≤ min(expiry, 120s)) remains as a documented FALLBACK for clients that
-mishandle MRTR — primary path is retry-native. This extends the bait-and-switch defense
-into the protocol layer natively and eliminates the held-connection problem class.
+Poll-and-hold (≤ min(expiry, 120s), 250ms poll interval) remains as a documented FALLBACK
+for legacy clients that mishandle MRTR — primary path is retry-native. This extends the
+bait-and-switch defense into the protocol layer natively and eliminates the
+held-connection problem class for modern clients.
 
 ## params_hash preimage per surface (review-3 P1-7)
 
@@ -130,13 +146,13 @@ MRTR is the TRANSPORT for HITL, not the HITL itself:
 |---|---|
 | MCP framing | Official `mcp` Rust SDK (JSON-RPC 2.0 over streamable HTTP) |
 | Proxy | `axum` reverse proxy + `reqwest` upstream client, bidirectional response streaming |
-| Fast path | Mcp-Method/Mcp-Name routing; `needs_params(policy_set, tool)` from the engine |
-| Escalation | MRTR retry-native primary: signed requestState (HMAC over canonical_json of {escalation_id, expires_at, params_binding_hash, agent_id} — Law 4); client retries → verify → approved/unconsumed/params-bound → forward. Poll-and-hold ≤120s as fallback only |
+| Fast path | Body method/name authoritative; mirrored Mcp-Method/Mcp-Name headers validated against body (400 -32020 on mismatch); `needs_params(policy_set, tool)` from the engine |
+| Escalation | MRTR retry-native primary: signed opaque-string requestState (HKDF derive("requestState") HMAC over canonical_json of {escalation_id, expires_at, params_binding_hash, agent_id} — Law 4), echoed in `params.requestState`; client retries → verify → approved/unconsumed/params-bound → forward. Poll-and-hold (min(expiry,120s), 250ms poll) fallback only for legacy clients |
 | Identity | agent_id is PINNED to the authenticated API key server-side (agent_api_keys.agent_id) — NO request-supplied or env-var override in gateway mode (spoofing vector; review-4 B3). CHAPERONE_AGENT_ID override exists ONLY for the hook/shim local seams (single-user machines, documented best-effort per aarm-mapping R6) |
 | OAuth | Transparent passthrough — zero changes to clients or servers |
 | Config | --upstream <url>, --port, CHAPERONE_URL. Mode (enforce|shadow) is server-side operator config, never client-supplied (review-4 B1) |
 | Body handling | params_hash requires full body buffering BEFORE the verdict: buffered by design; explicit max-body-size with fail-closed reject (memory-DoS defense). Governed calls are NOT claimed as byte-perfect streaming (review-4 D) |
-| Testing | fake_mcp_server fixture; e2e real MCP client session → allow/block/escalate wire behavior + ledger +N |
+| Testing | fake_mcp_server fixture (mock-stripe HTTP); e2e streamable-HTTP MCP session → allow/block/escalate/MRTR retry + legacy poll-and-hold + ledger |
 
 ## Pitch
 
