@@ -12,14 +12,15 @@ pub struct PolicyArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum PolicyCommand {
-    /// Compile an SOP into validated IR via the offline provider (fixture in
-    /// CI; anthropic/openai-compat/ollama when wired). Never auto-activates.
+    /// Compile an SOP into validated IR via the configured provider (auto from
+    /// env; fixture for recorded offline IR). Never auto-activates.
     Compile {
         /// Path to the SOP text file.
         sop: String,
-        /// Provider: fixture (default) | anthropic | openai-compat | ollama.
-        #[arg(long, default_value = "fixture")]
-        provider: String,
+        /// Provider: auto (default: anthropic/openai-compat/ollama from env) |
+        /// anthropic | openai-compat | ollama | fixture.
+        #[arg(long)]
+        provider: Option<String>,
         /// Non-interactive: write the compiled IR to this path instead of
         /// prompting (still never activates).
         #[arg(long)]
@@ -49,7 +50,7 @@ pub enum PolicyCommand {
 pub async fn run_policy(args: PolicyArgs) -> i32 {
     match args.command {
         PolicyCommand::Compile { sop, provider, out } => {
-            compile(&sop, &provider, out.as_deref()).await
+            compile(&sop, provider.as_deref(), out.as_deref()).await
         }
         PolicyCommand::Lint { path } => lint(&path),
         PolicyCommand::Load { path } => load(&path).await,
@@ -59,7 +60,7 @@ pub async fn run_policy(args: PolicyArgs) -> i32 {
 
 /// The trust loop: compile → show the IR + conflict report → HUMAN APPROVE
 /// → only then write the policy version as a DRAFT (never active).
-async fn compile(sop_path: &str, provider: &str, out: Option<&str>) -> i32 {
+async fn compile(sop_path: &str, provider: Option<&str>, out: Option<&str>) -> i32 {
     // Ingest the document via the DocumentParser (md/txt/pdf/docx/html), not a
     // raw text read — the SOP source is a real document (flows/01 ingestion).
     let bytes = match std::fs::read(sop_path) {
@@ -77,14 +78,17 @@ async fn compile(sop_path: &str, provider: &str, out: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let kind = match chaperone_core::compiler::providers::ProviderKind::parse(provider) {
-        Some(k) => k,
-        None => {
-            eprintln!(
-                "chaperone: unknown provider {provider:?} (fixture|anthropic|openai-compat|ollama)"
-            );
-            return 1;
-        }
+    let kind = match provider {
+        None | Some("auto") => detect_provider(),
+        Some(name) => match chaperone_core::compiler::providers::ProviderKind::parse(name) {
+            Some(k) => k,
+            None => {
+                eprintln!(
+                    "chaperone: unknown provider {name:?} (auto|fixture|anthropic|openai-compat|ollama)"
+                );
+                return 1;
+            }
+        },
     };
     // The fixture provider needs a recorded sibling response (offline CI path);
     // everything else is built from the environment.
@@ -116,6 +120,11 @@ async fn compile(sop_path: &str, provider: &str, out: Option<&str>) -> i32 {
         Ok(r) => r,
         Err(e) => {
             eprintln!("chaperone: compile failed: {e}");
+            if kind == chaperone_core::compiler::providers::ProviderKind::Ollama {
+                eprintln!(
+                    "chaperone: no provider configured by default uses local Ollama at http://127.0.0.1:11434; start Ollama or pass --provider anthropic|openai-compat with an API key (or --provider fixture for recorded IR)"
+                );
+            }
             return 1;
         }
     };
@@ -149,7 +158,7 @@ async fn compile(sop_path: &str, provider: &str, out: Option<&str>) -> i32 {
         eprintln!("chaperone: compile aborted — nothing was written");
         return 1;
     }
-    match write_draft(&result).await {
+    match write_draft(&result, &sop).await {
         Ok(()) => {
             println!(
                 "chaperone: draft saved (policy {} — NOT active; run 'policy activate')",
@@ -164,28 +173,54 @@ async fn compile(sop_path: &str, provider: &str, out: Option<&str>) -> i32 {
     }
 }
 
+/// Pick the provider from the environment when `--provider` is omitted:
+/// Anthropic key -> anthropic; Groq/Gemini/OpenAI key -> openai-compat;
+/// otherwise local Ollama (the local-first default).
+fn detect_provider() -> chaperone_core::compiler::providers::ProviderKind {
+    use chaperone_core::compiler::providers::ProviderKind;
+    let has = |key: &str| std::env::var(key).map(|v| !v.is_empty()).unwrap_or(false);
+    if has("ANTHROPIC_API_KEY") {
+        ProviderKind::Anthropic
+    } else if has("GROQ_API_KEY") || has("GEMINI_API_KEY") || has("OPENAI_API_KEY") {
+        ProviderKind::OpenaiCompat
+    } else {
+        ProviderKind::Ollama
+    }
+}
+
 /// Write the compiled policy as a DRAFT version (never active — activation is
 /// a separate explicit step).
-async fn write_draft(result: &chaperone_core::compiler::CompileResult) -> Result<(), String> {
+async fn write_draft(
+    result: &chaperone_core::compiler::CompileResult,
+    sop: &str,
+) -> Result<(), String> {
     let store = super::open_store().await?;
-    let ir_json = serde_json::to_string(&result.policy).map_err(|e| e.to_string())?;
+    let policy_id = result.policy.policy_id.clone();
+    let version = store
+        .list_policy_versions(&policy_id)
+        .await
+        .map(|rows| rows.iter().map(|r| r.version).max().unwrap_or(0) + 1)
+        .unwrap_or(1);
+    // Pin the assigned version in the stored IR BEFORE hashing so the row
+    // version, IR version, and policy_hash all agree.
+    let mut policy = result.policy.clone();
+    policy.version = version as u32;
+    let ir_json = serde_json::to_string(&policy).map_err(|e| e.to_string())?;
     let policy_hash =
         chaperone_core::canonical::sha256_hex(&chaperone_core::canonical::canonical_dumps(
             &serde_json::from_str::<serde_json::Value>(&ir_json).map_err(|e| e.to_string())?,
         ));
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    // Next version number = current max + 1 (draft).
-    let version = store
-        .list_policy_versions(&result.policy.policy_id)
+    store
+        .upsert_policy(&policy_id, &policy.description, None)
         .await
-        .map(|rows| rows.iter().map(|r| r.version).max().unwrap_or(0) + 1)
-        .unwrap_or(1);
+        .map_err(|e| e.to_string())?;
     store
         .insert_policy_version(&chaperone_core::storage::store::PolicyVersionRow {
-            policy_id: result.policy.policy_id.clone(),
+            policy_id,
             version,
             status: "draft".into(),
-            raw_sop_text: None,
+            raw_sop_text: Some(sop.to_string()),
             ir_json,
             cedar_text: result.cedar_text.clone(),
             policy_hash,
@@ -286,7 +321,7 @@ async fn load(path: &str) -> i32 {
             return 1;
         }
     };
-    let policy: chaperone_core::models::ir::Policy = match serde_json::from_str(&text) {
+    let mut policy: chaperone_core::models::ir::Policy = match serde_json::from_str(&text) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("chaperone: invalid policy IR: {e}");
@@ -323,6 +358,19 @@ async fn load(path: &str) -> i32 {
         }
     };
     let policy_id = policy.policy_id.clone();
+    // Next version = current max + 1; pin it in the IR before hashing.
+    let version = store
+        .list_policy_versions(&policy_id)
+        .await
+        .map(|rows| rows.iter().map(|r| r.version).max().unwrap_or(0) + 1)
+        .unwrap_or(1);
+    policy.version = version as u32;
+    if let Err(e) =
+        chaperone_core::engine::cedar_engine::CedarEngine::compile(std::slice::from_ref(&policy))
+    {
+        eprintln!("chaperone: Cedar policy compile failed: {e}");
+        return 1;
+    }
     let ir_json = serde_json::to_string(&policy)
         .map_err(|e| e.to_string())
         .unwrap_or_default();
@@ -331,12 +379,6 @@ async fn load(path: &str) -> i32 {
             &serde_json::from_str::<serde_json::Value>(&ir_json).unwrap_or(serde_json::Value::Null),
         ));
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    // Next version = current max + 1.
-    let version = store
-        .list_policy_versions(&policy_id)
-        .await
-        .map(|rows| rows.iter().map(|r| r.version).max().unwrap_or(0) + 1)
-        .unwrap_or(1);
     // Upsert the shell + insert the version + activate.
     if let Err(e) = store
         .upsert_policy(&policy_id, &policy.description, None)

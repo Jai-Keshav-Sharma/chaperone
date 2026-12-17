@@ -71,25 +71,31 @@ git clone https://github.com/Jai-Keshav-Sharma/chaperone.git
 cd chaperone
 cargo build -p chaperone-cli --release
 
+# build the dashboard assets (once; served by `chaperone serve`)
+npm --prefix dashboard install && npm --prefix dashboard run build
+
 # install: DB + starter safety policy + hook wiring
 chaperone init
 
-# run the gate + dashboard API
+# run the gate + dashboard on http://127.0.0.1:8400
 chaperone serve
 ```
 
-Open the dashboard, paste the token from `init`, ask your agent to
-`rm -rf /`, and watch it get blocked with a receipt:
+Open `http://127.0.0.1:8400` and paste the dashboard session token printed by
+`chaperone serve` (`dev-token` by default). Ask your agent to `rm -rf /`, and
+watch it get blocked with a receipt:
 
 ```bash
 chaperone ledger verify      # CHAIN OK
 ```
 
-Compile a policy from a plain-English SOP (PDF / Markdown / DOCX):
+Compile a policy from a plain-English SOP (PDF / Markdown / DOCX). The provider
+is auto-detected from your environment (Anthropic/Groq/Gemini/OpenAI key, else
+local Ollama); pass `--provider` to override:
 
 ```bash
-chaperone policy compile ./refund-sop.pdf --provider ollama
-chaperone policy activate refund-sop
+chaperone policy compile ./refund-sop.pdf
+chaperone policy activate refund-sop <version>
 ```
 
 The compile is LLM-assisted, **offline**, and nothing activates without a

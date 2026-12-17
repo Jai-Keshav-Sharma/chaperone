@@ -31,3 +31,6 @@ sha2 = "0.11.0"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "io-std", "process"] }
 ureq = { version = "3.4.0", default-features = false, features = ["json"] }
 uuid = { version = "1.26.0", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
