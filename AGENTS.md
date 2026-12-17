@@ -75,6 +75,10 @@ behavior regardless of tool:
 
 - `.agents/skills/karpathy-guidelines/SKILL.md` — CANONICAL (behavioral coding
   guidelines; the agents.md/agentskills.io ecosystem standard)
+- `.agents/skills/research-first-engineering/SKILL.md` — CANONICAL (design-decision
+  discipline: research alternatives + incumbents on the internet before choosing;
+  simplest reliable, scalable design; no heuristics; no speculative complexity;
+  no handling for impossible states)
 - `.agents/skills/impeccable/SKILL.md` — CANONICAL (UI anti-pattern detection
   + design-quality rules, 59 deterministic detectors; each harness dir has
   its provider-specific copy)
@@ -92,8 +96,22 @@ is provider-tuned per harness — keep each provider's copy intact):
 - `.commandcode/skills/*/SKILL.md` — Command Code
 
 MANDATORY CODING BEHAVIOR: before writing, changing, fixing, or refactoring ANY code,
-load and apply the `karpathy-guidelines` skill. This is a hard rule, not a suggestion —
-if the skill content is not in your context, pause and load it first.
+load and apply the `karpathy-guidelines` skill AND the `research-first-engineering`
+skill. This is a hard rule, not a suggestion — if either skill's content is not in
+your context, pause and load it first.
+
+MANDATORY DESIGN BEHAVIOR (from `research-first-engineering`): before ANY design or
+implementation decision (library/crate/dependency, algorithm, schema, protocol, API or
+wire shape, data model, config, migration, concurrency, caching, auth, error-handling,
+architecture, refactor shape), you MUST (1) research the available alternatives on the
+internet from primary sources, (2) find out how incumbents (docs/competitive-positioning.md
+cohort — OPA/Cerbos/Oso, MCP gateways, AARM/MCP/Cedar specs — and dominant ecosystem
+implementations) solve it, then (3) choose the best-evidenced option and record
+`Decision / Why / Alternatives considered / Sources` in the commit body (and update
+`docs/` in the same commit if a spec'd behavior changes). No heuristics, no magic
+numbers without a source; no speculative abstraction or config nobody asked for; no
+handling for states that cannot occur — make impossible states unrepresentable instead.
+This is a hard rule, not a suggestion.
 
 MANDATORY UI BEHAVIOR: when building or changing ANY UI component — the dashboard
 (React/TS inbox, live decision stream, ledger explorer), landing page, or any other
@@ -105,7 +123,8 @@ hard rule, not a suggestion.
 SYNC LAW: if you edit a canonical copy (`.agents/skills/`), apply the identical change
 to the other three in the same commit. The four copies must never diverge. (Exception:
 impeccable's SKILL.md is provider-tuned — only the canonical `.agents/` copy is the
-sync source for karpathy-guidelines, design-taste-frontend, and motion-framer.)
+sync source for karpathy-guidelines, research-first-engineering, design-taste-frontend,
+and motion-framer.)
 
 ## Conventions
 
