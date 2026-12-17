@@ -189,9 +189,15 @@ where
         }
     }
 
+    /// Drop the cached policy set so the next decision reloads after a
+    /// policy activation (immediate effect instead of TTL wait).
+    pub async fn invalidate_policies(&self) {
+        self.policies.invalidate().await;
+    }
+
     /// The hot path (flows/02). Idempotent on request_id: replays return the
     /// original decision (ledger DuplicateEntry is answered from the original
-    /// entry — no double evaluation, no double append).
+    /// entry - no double evaluation, no double append).
     pub async fn decide(&self, req: &DecisionRequest) -> DecisionEnvelope {
         let start = Instant::now();
 

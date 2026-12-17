@@ -119,13 +119,8 @@ pub async fn compile_policy(
         Ok(Ok(mut r)) => {
             // Persist as an inert DRAFT (Law 2: LLM output is never active until
             // a separate human-gated activate). Assign the real version number
-            // and return it so the UI activates exactly this version.
-            let ir_json = serde_json::to_string(&r.policy).unwrap_or_else(|_| "{}".to_string());
-            let policy_hash =
-                chaperone_core::canonical::sha256_hex(&chaperone_core::canonical::canonical_dumps(
-                    &serde_json::from_str::<serde_json::Value>(&ir_json)
-                        .unwrap_or(serde_json::Value::Null),
-                ));
+            // BEFORE serializing so the stored IR and its hash carry the same
+            // version as the policy_versions row.
             let policy_id = r.policy.policy_id.clone();
             let version = _state
                 .store
@@ -134,6 +129,12 @@ pub async fn compile_policy(
                 .map(|rows| rows.iter().map(|v| v.version).max().unwrap_or(0) + 1)
                 .unwrap_or(1);
             r.policy.version = version as u32;
+            let ir_json = serde_json::to_string(&r.policy).unwrap_or_else(|_| "{}".to_string());
+            let policy_hash =
+                chaperone_core::canonical::sha256_hex(&chaperone_core::canonical::canonical_dumps(
+                    &serde_json::from_str::<serde_json::Value>(&ir_json)
+                        .unwrap_or(serde_json::Value::Null),
+                ));
 
             if let Err(e) = _state
                 .store
@@ -286,7 +287,12 @@ pub async fn activate_policy(
         );
     }
     match state.store.activate_policy_version(&id, body.version).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"activated": true}))).into_response(),
+        Ok(()) => {
+            // Drop the cached policy set (and broadcast on Redis when enabled)
+            // so the newly activated version governs the very next decision.
+            state.decisions.invalidate_policies().await;
+            (StatusCode::OK, Json(serde_json::json!({"activated": true}))).into_response()
+        }
         Err(_) => error::not_found(format!("policy {id} v{}", body.version)),
     }
 }

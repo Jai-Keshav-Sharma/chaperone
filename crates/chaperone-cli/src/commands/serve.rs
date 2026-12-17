@@ -21,6 +21,9 @@ pub struct ServeArgs {
     /// ungoverned_default: block (serve default) | allow.
     #[arg(long, default_value = "block")]
     pub ungoverned_default: String,
+    /// Directory containing the built dashboard (index.html + assets).
+    #[arg(long, default_value = "dashboard/dist")]
+    pub dashboard_dir: String,
 }
 
 pub async fn run_serve(args: ServeArgs) -> i32 {
@@ -176,6 +179,17 @@ pub async fn run_serve(args: ServeArgs) -> i32 {
     );
 
     let app = chaperone_server::app_with_rate_limit(state, chaperone_server::default_rate_limit());
+    let dashboard_dir = std::path::PathBuf::from(&args.dashboard_dir);
+    let dashboard_served = dashboard_dir.join("index.html").is_file();
+    let app = if dashboard_served {
+        chaperone_server::with_dashboard(app, dashboard_dir.clone())
+    } else {
+        eprintln!(
+            "chaperone: dashboard not found at {} (build it with `npm --prefix dashboard run build`); API only",
+            dashboard_dir.display()
+        );
+        app
+    };
     let addr = format!("{}:{}", args.host, args.port);
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -188,6 +202,9 @@ pub async fn run_serve(args: ServeArgs) -> i32 {
         "chaperone: serving on http://{addr} (mode={})",
         mode.as_str()
     );
+    if dashboard_served {
+        println!("chaperone: dashboard: http://{addr}");
+    }
     // Dashboard auth (flows/03 SEC-3: the inbox is NEVER unauthenticated). The
     // dev/admin key doubles as the dashboard session token — print it so the
     // operator can paste it into the dashboard's token gate.

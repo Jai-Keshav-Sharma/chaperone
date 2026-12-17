@@ -84,6 +84,11 @@ pub trait PolicyProvider: Send + Sync {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<CompiledPolicies, DecisionError>> + Send + '_>,
     >;
+
+    /// Drop any cached copy after a policy activation (default: no cache).
+    fn invalidate(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 /// SQLite-backed loader: reads the active policy set from the Store.
@@ -297,6 +302,15 @@ impl<P: PolicyProvider + Send + Sync> PolicyProvider for PolicyCache<P> {
         Box<dyn std::future::Future<Output = Result<CompiledPolicies, DecisionError>> + Send + '_>,
     > {
         Box::pin(async move { self.get().await })
+    }
+
+    fn invalidate(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            PolicyCache::invalidate(self);
+            if let Some(redis) = self.redis() {
+                redis.publish_invalidate().await;
+            }
+        })
     }
 }
 
