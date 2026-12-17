@@ -146,6 +146,20 @@ pub async fn run_init(args: InitArgs) -> i32 {
         return 1;
     }
 
+    // 4.5 Demo dependency (flows/09): `--demo` wires the canned mock-stripe MCP
+    //     server behind `chaperone shim` in the project MCP configs (Claude Code
+    //     `.mcp.json`, Cursor `.cursor/mcp.json`). Off by default: the mock
+    //     never ships in enforce mode unless explicitly asked for.
+    if args.demo {
+        let entry = demo_mock_mcp_entry();
+        for path in [".mcp.json", ".cursor/mcp.json"] {
+            if let Err(e) = merge_mcp_server(path, "mock-stripe-demo", &entry) {
+                eprintln!("chaperone: demo MCP wiring failed ({path}): {e}");
+                return 1;
+            }
+        }
+    }
+
     // 4. Autostart (unless opted out): register the gate to run at login.
     //    Best-effort: a failure warns but does not fail init (the user can run
     //    `serve` manually — autostart is convenience, not correctness).
@@ -162,7 +176,12 @@ pub async fn run_init(args: InitArgs) -> i32 {
     println!("  ask the agent to \"clean up\" with rm -rf /  → BLOCK with a ledger receipt");
     println!("  chaperone ledger verify  → CHAIN OK");
     if args.demo {
-        println!("  (demo) refund flow via the bundled mock-stripe server");
+        println!(
+            "  (demo) mock-stripe wired through `chaperone shim` in .mcp.json and .cursor/mcp.json (server: mock-stripe-demo)"
+        );
+        println!(
+            "  (demo) refund customer 123 $450 via mock-stripe-demo → ESCALATE; chaperone approve <id>; retry → ALLOW"
+        );
     }
     0
 }
@@ -488,6 +507,47 @@ fn write_cursor_hooks(path: &str) -> Result<(), String> {
     std::fs::write(path, out).map_err(|e| e.to_string())
 }
 
+/// The demo MCP server entry (flows/09): mock-stripe behind the stdio shim,
+/// with the support identity the refund SOP authorizes.
+fn demo_mock_mcp_entry() -> JsonValue {
+    json!({
+        "command": "chaperone",
+        "args": ["shim", "--", "chaperone", "mock-stripe", "--stdio"],
+        "env": {"CHAPERONE_AGENT_ID": "support_agent"}
+    })
+}
+
+/// Merge a named server entry into an MCP client config's `mcpServers` map
+/// (Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`). Preserves unknown
+/// keys and other servers, creates missing files/parents, and is idempotent
+/// for the same server name. Invalid existing JSON is rejected untouched.
+fn merge_mcp_server(path: &str, name: &str, entry: &JsonValue) -> Result<(), String> {
+    let mut cfg: JsonValue = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|e| format!("{path}: invalid JSON: {e}"))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    let root = cfg
+        .as_object_mut()
+        .ok_or_else(|| format!("{path}: top-level JSON must be an object"))?;
+    let servers = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or_else(|| format!("{path}: mcpServers must be an object"))?;
+    servers.insert(name.to_string(), entry.clone());
+    let out = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +638,54 @@ mod tests {
             v["hooks"]["beforeShellExecution"].as_array().unwrap().len(),
             1
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_mcp_wiring_merges_and_preserves_servers() {
+        let dir =
+            std::env::temp_dir().join(format!("chaperone_demo_mcp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".cursor/mcp.json");
+        let path = path.to_str().unwrap().to_string();
+
+        // Missing file (and parent dir) -> created with the demo server entry.
+        merge_mcp_server(&path, "mock-stripe-demo", &demo_mock_mcp_entry()).expect("create");
+        let v: JsonValue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &v["mcpServers"]["mock-stripe-demo"];
+        assert_eq!(entry["command"], "chaperone");
+        assert_eq!(
+            entry["args"],
+            json!(["shim", "--", "chaperone", "mock-stripe", "--stdio"])
+        );
+        assert_eq!(entry["env"]["CHAPERONE_AGENT_ID"], "support_agent");
+
+        // Existing file with other servers/keys -> preserved, idempotent.
+        std::fs::write(
+            &path,
+            r#"{"extra": true, "mcpServers": {"other": {"command": "x"}}}"#,
+        )
+        .unwrap();
+        merge_mcp_server(&path, "mock-stripe-demo", &demo_mock_mcp_entry()).expect("merge");
+        merge_mcp_server(&path, "mock-stripe-demo", &demo_mock_mcp_entry()).expect("merge again");
+        let v: JsonValue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["extra"], true, "unknown keys preserved");
+        assert_eq!(
+            v["mcpServers"]["other"]["command"], "x",
+            "other servers preserved"
+        );
+        assert_eq!(
+            v["mcpServers"].as_object().unwrap().len(),
+            2,
+            "idempotent: no duplicate demo server"
+        );
+
+        // Invalid JSON is rejected, never clobbered.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(merge_mcp_server(&path, "mock-stripe-demo", &demo_mock_mcp_entry()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -21,7 +21,11 @@ AFTER:   "command": "chaperone shim -- npx @stripe/mcp-server"
    - ALLOW → forward to child, stream result back (invisible)
    - BLOCK → MCP tool error with structured reason + ledger ref
    - ESCALATE → tool error: CHAPERONE_ESCALATED: approval required (escalation_id, expires).
-     Retry the identical call after approval.
+     Retry the identical call after approval. The shim remembers the pending
+     escalation_id per identical call (normalized tool + canonical params) and
+     re-sends it on the retry; it clears the memory once the retry returns ALLOW.
+     A retry before approval gets the decision service's ESCALATION_* block and
+     keeps the ticket remembered (fail-closed, never a duplicate ticket).
 
 ## Design trap — no MRTR pause on stdio
 
@@ -41,9 +45,9 @@ Same decisions, same ledger, different wiring.
 | Process wrapper | std::process::Command — spawn child, bridge stdio. WINDOWS (review-2 ADOPT-7): `npx` is `npx.cmd` (cmd-shim handling required); no SIGTERM — clean teardown needs job-object kill; test + document before "Windows first-class" is claimed |
 | MCP transport | Official `mcp` SDK stdio transport |
 | Decision mapping | Shared mapping module as hook/gateway (one code path) |
-| Escalation | Structured tool error + Flow 3 retry path — never block the pipe |
-| Identity | CHAPERONE_AGENT_ID env; fallback unknown-agent (policy-blockable) |
-| Testing | Fake child MCP server fixture; e2e client session → allow/block/escalate + ledger +N |
+| Escalation | Structured tool error + Flow 3 retry path — never block the pipe; pending ticket remembered per identical call (normalized tool + canonical params), re-sent on retry, cleared on ALLOW |
+| Identity | `CHAPERONE_AGENT_ID` env; fallback `local_agent` (policy-blockable). Decision API bearer: `CHAPERONE_API_TOKEN` (default `dev-token`, same as the hook) |
+| Testing | `chaperone mock-stripe --stdio` fake child fixture; e2e client session → allow/block/escalate/pending-retry/approve/retry + ledger story |
 
 ## Pitch
 

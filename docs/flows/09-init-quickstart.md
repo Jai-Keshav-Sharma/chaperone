@@ -62,9 +62,12 @@ tamper-evident receipt, a human approval, a completed retry. The demo IS the onb
 
 The demo's refund ESCALATE requires a refund tool the user doesn't have. `chaperone init
 --demo` bundles a tiny canned MOCK MCP server (mock-stripe: a `refunds.create` echo tool
-with recorded side effects, no network) and wires it through `chaperone shim` — so minute
-four happens offline on every machine. The mock is clearly labeled; it never ships in
-enforce mode by default.
+with recorded side effects, no network; `chaperone mock-stripe --stdio` for the shim, HTTP
+for the gateway) and wires it through `chaperone shim` by merging a `mock-stripe-demo`
+server entry (`chaperone shim -- chaperone mock-stripe --stdio`,
+`CHAPERONE_AGENT_ID=support_agent`) into the project `.mcp.json` (Claude Code) and
+`.cursor/mcp.json` (Cursor) — so minute four happens offline on every machine. The mock
+is clearly labeled; it never ships in enforce mode by default.
 
 ## Tooling
 
