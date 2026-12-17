@@ -199,7 +199,7 @@ fn gateway_mcp_flow_end_to_end() {
     let db_url = format!("sqlite://{}", db_path.display());
 
     // 1. init + refund policy (active; any agent, so demo-agent-token's bound
-    //    local_agent identity is authorized).
+    //    support_agent identity is authorized).
     let init = cli(&work, &home, &db_url, &["init", "--no-autostart"], None);
     assert_ok(&init, "init");
     let ir_path = work.join("refund-policy.ir.json");

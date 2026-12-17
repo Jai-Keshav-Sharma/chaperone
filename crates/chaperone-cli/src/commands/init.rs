@@ -103,9 +103,10 @@ pub async fn run_init(args: InitArgs) -> i32 {
             .ok(); // ignore if already exists (race-safe)
     }
 
-    // A demo key BOUND to the local agent — the gateway pins identity to the
-    // key (review-4 B3), so an admin key (agent_id: None) is refused for
-    // tools/call. This key lets the gateway demo run out of the box.
+    // A demo key BOUND to the support agent — the gateway pins identity to
+    // the key (review-4 B3), and the refund demo policy targets the support
+    // role. An admin key (agent_id: None) is refused for tools/call. This key
+    // lets the gateway refund demo run out of the box.
     let demo_key_hash = chaperone_core::canonical::sha256_hex("demo-agent-token");
     if store
         .get_api_key(&demo_key_hash)
@@ -117,7 +118,7 @@ pub async fn run_init(args: InitArgs) -> i32 {
         store
             .insert_api_key(&chaperone_core::storage::store::ApiKeyRow {
                 key_hash: demo_key_hash,
-                agent_id: Some("local_agent".into()),
+                agent_id: Some("support_agent".into()),
                 is_admin: false,
                 created_at: chrono::Utc::now().to_rfc3339(),
                 last_used_at: None,

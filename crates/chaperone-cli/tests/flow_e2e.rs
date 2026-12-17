@@ -106,7 +106,7 @@ fn decision(
 ) -> JsonValue {
     let body = json!({
         "request_id": request_id,
-        "agent_id": "local_agent",
+        "agent_id": "support_agent",
         "tool": tool,
         "params": params,
         "context": {
