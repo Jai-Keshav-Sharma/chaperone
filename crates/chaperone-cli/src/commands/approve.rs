@@ -101,10 +101,12 @@ async fn resolve(id: &str, status: &str, resolver: Option<&str>, note: Option<&s
             return 1;
         }
     };
-    match store
-        .resolve_escalation(id, status, resolver, note, None)
-        .await
-    {
+    let service = chaperone_core::escalation::service::EscalationService::new(
+        store,
+        std::sync::Arc::new(chaperone_core::clock::SystemClock),
+        900,
+    );
+    match service.resolve(id, status, resolver, note).await {
         Ok(()) => {
             println!("chaperone: {id} {status}");
             0

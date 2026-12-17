@@ -1108,6 +1108,9 @@ pub enum StoreError {
 
     #[error("not found: {0}")]
     NotFound(String),
+
+    #[error("ledger: {0}")]
+    Ledger(String),
 }
 
 // ChainError needs a Storage variant — we'll add it to the ledger module.

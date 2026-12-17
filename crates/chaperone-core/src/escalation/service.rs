@@ -174,6 +174,76 @@ impl EscalationService {
         self.store.consume_escalation(escalation_id).await
     }
 
+    /// Human resolution (flows/03 step 3): append the
+    /// ESCALATION_RESOLVED(APPROVED|DENIED) ledger entry BEFORE marking the
+    /// row (append-then-mark). Returns NotFound when the ticket is missing or
+    /// no longer pending (route maps this to 409).
+    pub async fn resolve(
+        &self,
+        escalation_id: &str,
+        status: &str,
+        resolver: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let (decision, reason_code) = match status {
+            "approved" => ("APPROVED", "ESCALATION_APPROVED"),
+            "denied" => ("DENIED", "ESCALATION_DENIED"),
+            _ => {
+                return Err(StoreError::NotFound(format!(
+                    "invalid resolution status {status}"
+                )));
+            }
+        };
+        let Some(row) = self.store.get_escalation(escalation_id).await? else {
+            return Err(StoreError::NotFound(format!(
+                "escalation {escalation_id} not found"
+            )));
+        };
+        if row.status != "pending" {
+            return Err(StoreError::NotFound(format!(
+                "escalation {escalation_id} not pending"
+            )));
+        }
+        let now = self.clock.now();
+        let entry = self.resolution_entry(&row, now, decision, reason_code);
+        let entry_seq = match crate::ledger::chain::append(&self.store, entry).await {
+            Ok((seq, _)) => seq as i64,
+            Err(crate::ledger::ChainError::DuplicateEntry { .. }) => {
+                // Concurrent resolution loser: the winner's entry is already
+                // in the ledger (409 at the route).
+                return Err(StoreError::NotFound(format!(
+                    "escalation {escalation_id} already resolved"
+                )));
+            }
+            Err(e) => {
+                return Err(StoreError::Ledger(format!(
+                    "append failed for {escalation_id}: {e}"
+                )));
+            }
+        };
+        match self
+            .store
+            .resolve_escalation(escalation_id, status, resolver, note, Some(entry_seq))
+            .await
+        {
+            Ok(()) => {
+                self.notify(EscalationEvent {
+                    escalation_id: escalation_id.to_string(),
+                    event: status.to_string(),
+                    agent_id: row.agent_id.clone(),
+                    tool: row.tool.clone(),
+                    policy_id: row.policy_id.clone(),
+                    expires_at: row.expires_at.clone(),
+                });
+                Ok(())
+            }
+            Err(StoreError::NotFound(_)) => Err(StoreError::NotFound(format!(
+                "escalation {escalation_id} not pending"
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Sweep overdue pending escalations to expired, appending one
     /// ESCALATION_RESOLVED(EXPIRED) ledger entry each (flows/03: the sweeper
     /// appends entry_type=ESCALATION_RESOLVED, decision=EXPIRED; review-3
@@ -192,7 +262,7 @@ impl EscalationService {
                 // 1. Append the ESCALATION_RESOLVED(EXPIRED) ledger entry
                 //    (ChainStore is implemented by Store — same DB, same
                 //    transaction boundary; the entry links the escalation).
-                let entry = self.expired_resolution_entry(&row, now);
+                let entry = self.resolution_entry(&row, now, "EXPIRED", "ESCALATION_EXPIRED");
                 let appended = crate::ledger::chain::append(&self.store, entry).await;
                 let entry_seq = match appended {
                     Ok((seq, _)) => Some(seq as i64),
@@ -223,14 +293,16 @@ impl EscalationService {
         Ok(expired)
     }
 
-    /// Build the ESCALATION_RESOLVED(EXPIRED) ledger entry for a swept ticket.
+    /// Build an ESCALATION_RESOLVED ledger entry (APPROVED|DENIED|EXPIRED).
     /// The preimage pins the escalation context (request_id, agent, tool,
-    /// params_hash, policy) so the evidence chain ties the expiry to the
+    /// params_hash, policy) so the evidence chain ties the resolution to the
     /// original decision.
-    fn expired_resolution_entry(
+    fn resolution_entry(
         &self,
         row: &EscalationRow,
         now: chrono::DateTime<chrono::Utc>,
+        decision: &str,
+        reason_code: &str,
     ) -> crate::models::ledger::LedgerEntry {
         let z = "0".repeat(64);
         crate::models::ledger::LedgerEntry {
@@ -248,12 +320,12 @@ impl EscalationService {
             // (The evidence substance is the ESCALATION_RESOLVED link itself.)
             params_hash: z.clone(),
             tenant_id: None,
-            decision: "EXPIRED".to_string(),
+            decision: decision.to_string(),
             policy_id: row.policy_id.clone(),
             policy_version: row.policy_version as u32,
             policy_hash: z.clone(),
             determining_rule_ids: Vec::new(),
-            reason_code: "ESCALATION_EXPIRED".to_string(),
+            reason_code: reason_code.to_string(),
             decision_trace: "[]".to_string(),
             evaluation_latency_ms: 0.0,
             escalation_id: Some(row.escalation_id.clone()),
@@ -451,5 +523,57 @@ mod tests {
             .await
             .expect("consume after expiry");
         assert_eq!(rc, ReasonCode::EscalationExpired);
+    }
+
+    #[sqlx::test]
+    async fn resolve_appends_ledger_entry_before_marking_row(pool: sqlx::SqlitePool) {
+        seed_agent(&pool).await;
+        let store = Store::from_test_pool(pool.clone());
+        crate::ledger::chain::append_genesis(&store)
+            .await
+            .expect("genesis");
+        let svc = service(pool.clone());
+        svc.create(
+            "esc_5",
+            &req(450),
+            "pol_refunds",
+            3,
+            &["r-escalate-mid".into()],
+        )
+        .await
+        .expect("create");
+
+        svc.resolve("esc_5", "approved", Some("manager"), Some("ok"))
+            .await
+            .expect("resolve");
+
+        // Ledger: ESCALATION_RESOLVED(APPROVED) linked to the ticket.
+        let last = store.last_entry().await.unwrap().expect("last entry");
+        assert_eq!(
+            last.entry_type,
+            crate::models::ledger::EntryType::EscalationResolved
+        );
+        assert_eq!(last.decision, "APPROVED");
+        assert_eq!(last.reason_code, "ESCALATION_APPROVED");
+        assert_eq!(last.escalation_id.as_deref(), Some("esc_5"));
+        assert_eq!(last.entry_seq, 1, "genesis(0) + resolution(1)");
+
+        // Row: approved + resolver/note + resolution_entry_seq attached.
+        let row = store.get_escalation("esc_5").await.unwrap().expect("row");
+        assert_eq!(row.status, "approved");
+        assert_eq!(row.resolver.as_deref(), Some("manager"));
+        assert_eq!(row.resolution_note.as_deref(), Some("ok"));
+        assert_eq!(row.resolution_entry_seq, Some(1));
+
+        // A second resolution is not pending: no second ledger entry.
+        assert!(matches!(
+            svc.resolve("esc_5", "denied", None, None).await,
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(
+            store.all_ledger_entries().await.unwrap().len(),
+            2,
+            "no duplicate resolution entry"
+        );
     }
 }

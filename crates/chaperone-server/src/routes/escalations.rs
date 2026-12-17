@@ -74,14 +74,8 @@ pub async fn resolve_escalation(
         _ => return error::malformed("resolution must be approve or deny"),
     };
     match state
-        .store
-        .resolve_escalation(
-            &id,
-            status,
-            body.resolver.as_deref(),
-            body.note.as_deref(),
-            None,
-        )
+        .escalations
+        .resolve(&id, status, body.resolver.as_deref(), body.note.as_deref())
         .await
     {
         Ok(()) => (
