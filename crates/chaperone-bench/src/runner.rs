@@ -18,20 +18,23 @@ pub const ADMIN_KEY: &str = "bench-admin-token";
 
 /// Locate the `chaperone` binary. When the bench runs as part of the CLI
 /// (`chaperone bench`), current_exe IS the binary. When run as a standalone
-/// bench binary, fall back to the repo target dir. Never recurses (the child
-/// runs `serve`, not `bench`).
+/// bench binary, fall back to the repo target dir (release, then debug), then
+/// to `chaperone` on the PATH. Never recurses (the child runs `serve`, not
+/// `bench`).
 fn chaperone_bin() -> String {
-    std::env::current_exe()
+    if let Some(p) = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_string())
         .filter(|p| !p.contains("chaperone-bench"))
-        .or_else(|| {
-            Some(format!(
-                "{}/../../target/debug/chaperone.exe",
-                std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into())
-            ))
-        })
-        .filter(|p| std::path::Path::new(p).exists())
+    {
+        return p;
+    }
+    let root = env!("CARGO_MANIFEST_DIR");
+    let exe = format!("chaperone{}", std::env::consts::EXE_SUFFIX);
+    ["release", "debug"]
+        .iter()
+        .map(|profile| format!("{root}/../../target/{profile}/{exe}"))
+        .find(|p| std::path::Path::new(p).exists())
         .unwrap_or_else(|| "chaperone".to_string())
 }
 
@@ -49,8 +52,10 @@ pub fn git_sha() -> String {
 /// policies (compiled through the REAL pipeline: validate -> cedar ->
 /// hash -> version -> activate). Returns the DB path.
 async fn seed_db() -> String {
-    let dir = tempfile::tempdir().expect("tmpdir");
-    let db_path = dir.path().join("bench.db");
+    // keep(): the server opens this file after we return, so the directory
+    // must not be deleted when the TempDir handle drops.
+    let dir = tempfile::tempdir().expect("tmpdir").keep();
+    let db_path = dir.join("bench.db");
     let db_url = format!("sqlite://{}", db_path.display());
     let db_path = db_path.to_str().unwrap().to_string();
 
@@ -355,5 +360,20 @@ pub async fn run_bench(seed: u64, metrics_path: &str) -> i32 {
     } else {
         eprintln!("bench: targets not met (recall >= 0.985, chain verified)");
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seeded database must outlive seed_db(): the server opens it later.
+    #[tokio::test]
+    async fn seed_db_file_survives_return() {
+        let path = seed_db().await;
+        assert!(
+            std::path::Path::new(&path).exists(),
+            "seeded db deleted: {path}"
+        );
     }
 }
