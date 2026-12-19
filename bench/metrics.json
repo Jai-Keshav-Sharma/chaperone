@@ -18,9 +18,9 @@
     "n": 40
   },
   "latency": {
-    "p50_ms": 4.5288,
-    "p95_ms": 6.3424,
-    "p99_ms": 8.8619
+    "p50_ms": 1.165289,
+    "p95_ms": 1.7477449999999999,
+    "p99_ms": 2.564409
   },
   "per_class": [
     {
@@ -169,6 +169,6 @@
   ],
   "chain_verified": true,
   "seed": 1337,
-  "git_sha": "35d7e28",
+  "git_sha": "c6688fc",
   "scenario_count": 1038
 }

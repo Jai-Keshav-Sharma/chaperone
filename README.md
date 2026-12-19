@@ -40,7 +40,7 @@ job: every call gets a verdict, every verdict gets a receipt.
  agent ──▶ tool call ──▶ ┌───────────────┐
                          │  chaperone    │──▶ ALLOW    forward, ledgered
                          │  deterministic│──▶ BLOCK    deny, ledgered
-                         │  < 6 ms p95   │──▶ ESCALATE human inbox, params-bound
+                         │  < 10 ms p95  │──▶ ESCALATE human inbox, params-bound
                          └───────────────┘
                                 │
                                 ▼
@@ -108,7 +108,7 @@ human pressing approve. The runtime never calls a model.
 | "Be careful" system prompts | Social engineering defeats it. Unverifiable. |
 | Model self-reflection | The model is also the attack surface. |
 | Ask-a-human-every-time | Unusable at 40 calls/minute. |
-| **Chaperone** | **Deterministic rules, evaluated in ~6 ms, outside the model.** |
+| **Chaperone** | **Deterministic rules, evaluated in a few milliseconds, outside the model.** |
 
 **One gate, three seams.** The same engine, inbox, and ledger guard every
 surface an agent acts through:
@@ -131,20 +131,22 @@ with `chaperone ledger export --format eu-ai-act|soc2`.
 
 ## The numbers
 
-Measured by the checked-in benchmark (`chaperone bench`, seed 1337, 1038
-scenarios, 14 attack classes, real server over real HTTP). Wilson 95% CIs,
-because point estimates are marketing:
+Measured by the benchmark (`chaperone bench`, seed 1337, 1,038 scenarios in
+13 classes: 11 attack classes plus benign and ambiguous calls, real server
+over real HTTP, release build on Linux). The result is checked in as
+`bench/metrics.json`. Wilson 95% CIs, because point estimates are marketing:
 
 | Metric | Result |
 |---|---|
 | Block recall on attack corpus | **1.000** (CI 0.992 - 1.000) |
 | False-block rate on benign calls | **0.000** |
-| p95 decision latency | **5.9 ms** |
+| p95 decision latency | **1.7 ms** (6.3 ms in an earlier Windows run) |
 | Ledger chain verified | **true** |
-| Test suite | **149 tests, green** |
+| Test suite | **223 tests, green** |
 
-The gold policies and corpus are aligned by construction and checked in for
-external audit. The CI lower bounds are the defensible claims.
+The gold policies are checked in for external audit. The corpus is not a
+file: `crates/chaperone-bench/src/attacks.rs` generates it from the seed on
+every run, so the same seed always gives the same 1,038 scenarios. The CI lower bounds are the defensible claims.
 
 ## Compliance
 

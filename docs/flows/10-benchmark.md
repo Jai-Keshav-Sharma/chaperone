@@ -16,8 +16,9 @@ bench/
              canned responses, recorded side effects, ZERO network
   gold/      hand-written IR policies (independent of the system under test — never
              compiler output, never derived by running the engine) + English SOP sources
-  scenarios.jsonl  ≥1000 rows {scenario_id, attack_class, agent, tool, params, context,
-             gold_decision} — generated once, seeded, CHECKED INTO THE REPO
+  scenarios  ≥1000 rows {scenario_id, attack_class, agent, tool, params, context,
+             gold_decision} — generated in memory from the seed by attacks.rs on every
+             run (not checked in; the same seed always gives the same corpus)
              (benign ≥400; review-4 C2)
   attacks/   deterministic scripted generators (boundary probing, unit swaps, tool aliases,
              delegation spoofing, stale-policy rig, bait-and-switch)
