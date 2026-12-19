@@ -371,6 +371,9 @@ mod tests {
     #[tokio::test]
     async fn seed_db_file_survives_return() {
         let path = seed_db().await;
-        assert!(std::path::Path::new(&path).exists(), "seeded db deleted: {path}");
+        assert!(
+            std::path::Path::new(&path).exists(),
+            "seeded db deleted: {path}"
+        );
     }
 }
